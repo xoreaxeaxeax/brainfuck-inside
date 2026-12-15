@@ -1,0 +1,1304 @@
+#!/usr/bin/env python3
+"""cms-map -- locate the CMS structures the CPUID read/write primitives patch.
+
+    python3 tools/cms-map cms-4.4.0#3.image
+    python3 tools/cms-map cms-4.4.0#3.image --patches
+    python3 tools/cms-map cms-4.4.0#3.image --header
+
+The cells the primitives patch sit in the CPUID handler, and their addresses move between
+builds. Nothing here is a typed address: the vendor-range bracket is found by its own constant
+beside the compare that reads it, the table base by the `addil` that builds it, the four quarter
+loads by being consecutive same-selector loads off one address register, and the scratch site by
+being the all-nop bundle the dispatchers converge on. Every field reports the structure it was
+found by, and a field that cannot be located raises instead of returning a default -- a map
+carrying a plausible wrong address is worse than no map.
+
+`--patches` goes one step further and derives the words a patch would install: the store patch is
+the handler's own store operation moved onto a quarter load's cell, and the read patch is a
+quarter load with its selector field changed, so each planted word is built out of words the image
+already holds. A located map is not an attestation that arming that build works.
+
+Python 3.8+, standard library only. No hardware and no network: the image you supply is the
+whole input.
+
+GENERATED FILE. It is derived from the working copies of the locator and the decoder by a
+generator, and a hand edit here is lost the next time that runs. Change the working copy instead.
+"""
+import json
+import os
+import re
+import struct
+import sys
+from collections import defaultdict
+
+ALU1_SEL_NON_MEMBER = frozenset((0x1C8,))
+
+
+CODE_START = 0x8E000
+DATA_START = 0x1823F0
+
+KNOWN_BUILDS = {
+    "9c71d970c916fbc3279e173ec46f56e801dedc9815ddb72520202c12cb66c39c": "4.4.03",
+    "903f63f8182dcb5d0885114a78420699034e3c74c7064549e5a404b675366a16": "4.4.1",
+    "b2cbe3330bb941a2133645677392542f0701cc283bb20f939a8b931a596e39bb": "4.3.4",
+    "b99f03b7d53c829455b9525426c867a402d8891f35a7a21443e74e8b155d8958": "4.2.6",
+    "ccbae93689d217d90855becdc3ebacb199436a1f45b228b7b1021c38f5bdee91": "4.1.7",
+    "887eadf879d090b0396a5d97d36d97dd3f54d99a2c2110fd7ebd85534582b91f": "4.5.2",   # unpack452 cell814=0
+    "f4ab04463e4b419eead23a480c0e110b13bf911f098d960f5f8ef622a1994734": "4.5.2-cell814=1",
+    "1040e9d284b666888e9f05922b8b98e516cde5c9f76509c06b8b547eea2e1dfc": "4.5.2-stub",  # unpack452's packed payload at 0x280000
+}
+BUILD_BOUNDS = {"4.4.03": (0x8E000, 0x1823F0), "4.4.1": (0x8E000, 0x182830), "4.3.4": (0x7D000, 0x1833F0),
+                "4.2.6": (0x8E000, 0x174F70), "4.1.7": (0x8E000, 0x1776F0), "4.5.2": (0x8E000, 0x189C00),
+                "4.5.2-stub": (0x280000, 0x2815D0),
+                "4.5.2-cell814=1": (0x8E000, 0x189C00)}
+
+
+def identify_build(data):
+    """The CMS build of an image's bytes, from KNOWN_BUILDS, or "unknown"."""
+    import hashlib
+    return KNOWN_BUILDS.get(hashlib.sha256(data).hexdigest(), "unknown")
+
+ALU_FILLER_OP = 0x14B
+LSU_FILLER_OP = 0x03B
+ALU_FILLER_OP_2 = 0x148
+
+LSU_FILLER_OP_2 = 0x02C
+
+
+def _nop_fix(which):
+    """Is the filler-recognition fix for this slot enabled? Default YES.
+
+        TMDIS_LEGACY_ALU_NOP=1      restore the pre-fix ALU behavior
+        TMDIS_LEGACY_LSU_NOP=1      restore the pre-fix LSU behavior
+        TMDIS_ALU_FILLER_2_FIX=0        the same thing, for commands written while it was opt-in
+        TMDIS_LSU_FILLER_2_FIX=0        likewise
+
+    Honoring the old `=0` spelling matters: a saved command carrying it was asking for the old
+    behavior, and silently giving it the new behavior is how a stale command stops meaning what it
+    says. `=1` on the old spelling is a no-op now rather than an error, which is what it should be.
+    """
+    if os.environ.get("TMDIS_LEGACY_%s_NOP" % which) == "1":
+        return False
+    if (os.environ.get("TMDIS_%s_FILLER_2_FIX" % which) == "0"
+            or os.environ.get("TMDIS_%s_NOP2_FIX" % which) == "0"):
+        return False
+    return True
+
+
+ALU_FILLER_2_FIX = _nop_fix("ALU")
+LSU_FILLER_2_FIX = _nop_fix("LSU")
+
+
+IMM32_MASK, IMM32_VALUE = 0x183, 0x183
+
+# Width field (word bits 0..1). Suffix "" for the 32-bit default; w=0 keeps an explicit
+# spelling rather than being silently dropped, because its byte count is undetermined. The
+# field truncates the destination write and preserves the bytes it does not cover: at w=1 the
+# low byte, at w=2 the low two, at w=3 all four. At w=0 all 32 bits of a 32-bit register are
+# written, which a wider write and an exactly-as-wide one both do, so `.w0` is not `.64` on
+# that evidence -- even though this program's own string pool holds `.8`, `.16`, `.32` and
+# `.64` and the other three are pinned.
+
+WIDTH_SUFFIX = {0: ".w0", 1: ".b", 2: ".h", 3: ""}
+
+
+def is_imm_form(op, slot=None):
+    """True if an **ALU** opcode uses the immediate operand form.
+
+      * 0x050 (ld) and 0x044 (st) -- register-form, rb IS the address register --
+        have that register defined in the previous 6 bundles at 78.1% / 79.2%,
+        against shuffle nulls of ~23%: a 3.4x separation.
+      * 0x053, 0x047 and 0x043 sit at 9.4% / 8.6% / 20.1% against their OWN nulls of
+        12.2% / 10.7% / 19.2% -- at or BELOW chance. Their `imm8>>2` has no
+        relationship to the surrounding code, because it is not a register.
+      * Corroborated without the def-use relation: 0x050/0x044 read width 3 (the
+        32-bit default) at 76%/81%, while 0x053/0x047 are roughly FLAT across 0-3,
+        which a real access width cannot be.
+    """
+    if slot == "LSU":
+        raise ValueError(
+            "is_imm_form() called on an LSU op (0x%03x). Read the selector from ra on "
+            "loads / rd on stores. For the address: on a REGISTER-form LSU op (low 2 bits "
+            "not 3) it is rb. On an IMMEDIATE-form one -- 0x053, 0x047, 0x043, 0x08b, "
+            "0x08f, 0x093 -- there is NO address register: the low 8 bits are an 8-bit "
+            "immediate selecting a static slot in the selector's space." % op)
+    return (op & 3) == 3
+
+
+REGNAMES = ["%%r%d" % i for i in range(64)]
+REGNAMES[47] = "%sp"            # ABI convention here, not a vendor mnemonic
+REGNAMES[62] = "%sink"          # vendor
+REGNAMES[63] = "%zero"          # vendor
+SR_BANK = {0x060: (0, "rd"), 0x068: (0, "wr"),
+           0x0E0: (1, "rd"), 0x0E8: (1, "wr"),
+           0x160: (2, "rd"), 0x168: (2, "wr"),
+           0x1E0: (3, "rd"), 0x1E8: (3, "wr")}
+
+BR_COND = ["o", "no", "b", "nb", "eq", "ne", "be", "nbe",
+           "s", "ns", "pe", "po", "lt.s", "ge.s", "le.s", "gt.s"]
+
+
+def bits(x, i, n):
+    return (x >> i) & ((1 << n) - 1)
+
+
+def sign_extend(x, n):
+    return x - (1 << n) if x & (1 << (n - 1)) else x
+
+
+# ---------- the field table ----------
+# ONE TABLE OF RECORD for the operation word's layout, read by `Op.__init__` going one way and by
+# `encode()` going the other. Both DIRECTIONS READ IT rather than being checked against each other
+# for drift: a decoder and an encoder that agree because they share a table cannot disagree, while
+# two that are compared can disagree for a whole run before the comparison is made.
+#
+# Each row is (name, lo, width, scale): the field occupies `width` bits at bit `lo`, and `scale`
+# is the left shift applied after extraction -- a direct BRU's target is a bundle index, 23 bits
+# standing for a 26-bit byte address.
+#
+# rb, imm8 and width OVERLAP, all three living in bits 0-7, and which is real is fixed by the
+# opcode's low two bits (`is_imm_form`). Decoding takes all three and lets fmt_op pick; encoding
+# cannot, so `encode()` takes one operand form and refuses both.
+FIELD_TYPE = ("type", 29, 3, 0)
+FIELDS_ALU = (("op", 20, 9, 0), ("rd", 14, 6, 0), ("ra", 8, 6, 0),
+              ("rb", 2, 6, 0), ("imm8", 0, 8, 0), ("width", 0, 2, 0))
+FIELDS_BRU = (("cond", 25, 4, 0), ("b24", 24, 1, 0), ("ind", 23, 1, 0))
+FIELDS_BRU_DIRECT = (("target", 0, 23, 3),)
+FIELDS_BRU_INDIRECT = (("b7_22", 7, 16, 0), ("ra", 1, 6, 0), ("b0", 0, 1, 0))
+
+
+def _read(word, rows):
+    return [(nm, ((word >> lo) & ((1 << n) - 1)) << sc) for nm, lo, n, sc in rows]
+
+
+def encode(slot, type, op=None, rd=None, ra=None, rb=None, imm8=None, width=None,
+           cond=None, b24=None, ind=None, target=None, b7_22=None, b0=None,
+           _rows=None):
+    """Build one operation word from its fields, the inverse of `Op.__init__` over the same table.
+
+    REFUSES AN OUT-OF-RANGE FIELD RATHER THAN MASKING IT, and that is not a nicety. A builder that
+    masks turns `alu(0x140, 64, 34, 25)` into `14002267`, which decodes as `rd=0` -- a guest
+    selector space on an LSU op and the unused-field encoding on `wrsr`, per this file's own
+    comments at LSU_FILLER_OP_2 and fmt_op. So a field one past its width reads as a different
+    operation rather than as an error, and refusing is the only answer that cannot be mistaken for
+    a result.
+    """
+    vals = dict(type=type, op=op, rd=rd, ra=ra, rb=rb, imm8=imm8, width=width,
+                cond=cond, b24=b24, ind=ind, target=target, b7_22=b7_22, b0=b0)
+    if _rows is None:
+        if slot == "BRU":
+            _rows = (FIELD_TYPE,) + FIELDS_BRU + (
+                FIELDS_BRU_INDIRECT if ind else FIELDS_BRU_DIRECT)
+        elif imm8 is not None:
+            if rb is not None or width is not None:
+                raise ValueError("imm8 and rb/width are the same bits -- pass one operand form")
+            _rows = (FIELD_TYPE,) + tuple(r for r in FIELDS_ALU if r[0] != "rb" and r[0] != "width")
+        else:
+            _rows = (FIELD_TYPE,) + tuple(r for r in FIELDS_ALU if r[0] != "imm8")
+    w = 0
+    for nm, lo, n, sc in _rows:
+        v = vals[nm]
+        if v is None:
+            if nm == "width":
+                v = 0                    # the register form's low 2 bits default to 0
+            else:
+                raise ValueError("%s is required for a %s word and was not given" % (nm, slot))
+        if sc:
+            if v & ((1 << sc) - 1):
+                raise ValueError("%s=%#x is not a multiple of %d" % (nm, v, 1 << sc))
+            v >>= sc
+        if not 0 <= v < (1 << n):
+            raise ValueError("%s=%r overflows %d bits -- refusing to mask it" % (nm, vals[nm], n))
+        w |= v << lo
+    return w
+
+
+class Op:
+    """One decoded operation slot."""
+    __slots__ = ("addr", "slot", "word", "type", "op", "rd", "ra", "rb",
+                 "imm8", "imm32", "cond", "ind", "b24", "b7_22", "b0", "target",
+                 "width")
+
+    def __init__(self, addr, slot, word):
+        self.addr, self.slot, self.word = addr, slot, word
+        self.imm32 = self.target = None
+        self.width = None
+        # EVERY FIELD POSITION COMES FROM THE TABLE ABOVE. Decoding and encoding read the one
+        # table, so the two directions cannot drift; the explicit `bits(word, 14, 6)` calls
+        # this replaced were a second copy of those positions. The encoding direction is named
+        # here as a direction and not as a symbol, because a copy of this decoder on its own
+        # may not carry the encoder.
+
+        self.type = (word >> 29) & 7
+        if slot == "BRU":
+            for nm, v in _read(word, FIELDS_BRU):
+                setattr(self, nm, v)
+            self.op = self.rd = self.ra = self.rb = self.imm8 = None
+            if self.ind:
+                for nm, v in _read(word, FIELDS_BRU_INDIRECT):
+                    setattr(self, nm, v)
+            else:
+                self.b7_22 = self.b0 = None
+                for nm, v in _read(word, FIELDS_BRU_DIRECT):
+                    setattr(self, nm, v)
+        else:
+            for nm, v in _read(word, FIELDS_ALU):
+                setattr(self, nm, v)
+            self.cond = self.ind = self.b24 = self.b7_22 = self.b0 = None
+
+    @property
+    def is_nop(self):
+        if self.slot == "LSU":
+            if self.op == LSU_FILLER_OP:
+                return True
+            # The second LSU filler encoding, gated on the operand tuple like the ALU one. See
+            # LSU_FILLER_OP_2 above: its rd=0 reads as a GUEST selector space, so leaving it visible
+            # fabricates accesses rather than merely inflating a count.
+            return (LSU_FILLER_2_FIX and self.op == LSU_FILLER_OP_2
+                    and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+        if self.slot not in ("ALU0", "ALU1"):
+            return False
+        if self.op == ALU_FILLER_OP:
+            return True
+        # The second filler encoding. Gated on the OPERAND TUPLE, because 0x148 also has 214
+        # live-operand sites in 4.4.03 that are real operations -- see ALU_FILLER_OP_2 above.
+        return (ALU_FILLER_2_FIX and self.op == ALU_FILLER_OP_2
+                and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+
+    def __repr__(self):
+        return "<%s %08x @%06x>" % (self.slot, self.word, self.addr)
+
+
+class Bundle:
+    __slots__ = ("addr", "size", "type", "commit", "ops", "imm32", "commit2")
+
+    def __init__(self, addr, size, btype, commit):
+        self.addr, self.size, self.type, self.commit = addr, size, btype, commit
+        self.ops = []
+        self.imm32 = None
+        self.commit2 = False
+
+    def slot(self, name):
+        for o in self.ops:
+            if o.slot == name:
+                return o
+        return None
+
+
+class Image:
+    """A decoded CMS image.
+
+    Note that addresses here are also FILE OFFSETS -- the extracted image is padded so
+    that offset equals runtime address -- which is why `data_start` merely bounds the
+    decode rather than relocating anything. When `data_start` is unknown the decode runs
+    to end of file, which means data gets decoded as instructions: that inflates
+    instruction and constant counts, so a LOW count measured that way is still a valid
+    upper bound while a high one proves nothing.
+    """
+
+    cache_tag = None
+
+    def __init__(self, path, code_start=None, data_start=None):
+        self.path = path
+        self.data = open(path, "rb").read()
+        self.build = identify_build(self.data)
+        # A DEFAULTED BOUND IS THE IDENTIFIED BUILD'S OWN, and 4.4.03's only where no build is
+        # identified. The module globals used to serve both roles, so `Image(path)` on a 4.5.2
+        # file decoded 0x8e000-0x1823f0 and left 30,736 bytes -- 3,332 bundles -- outside the
+        # decode while naming the build correctly on stderr. The banner said so, which is no
+        # protection for a caller that filters stderr: a pair census read 375 where the same
+        # census over the build's own bounds reads 379. Nothing pinned on 4.4.03 moves, because
+        # BUILD_BOUNDS["4.4.03"] is (CODE_START, DATA_START) by construction.
+        own = BUILD_BOUNDS.get(self.build)
+        self.code_start = (own[0] if own else CODE_START) if code_start is None else code_start
+        self.data_start = (own[1] if own else DATA_START) if data_start is None else data_start
+        self._announce_build(code_start is None, data_start is None, own is not None)
+        self.decoded_past_code = self.data_start > len(self.data)
+        self.bundles = {}          # addr -> Bundle
+        self.order = []            # sorted addrs
+        self._decode()
+        self._index()
+
+    def _announce_build(self, code_defaulted, data_defaulted, identified):
+        """Say which build this is, on stderr, every load -- a wrong-build decode returns
+        plausible output, so silence is the failure mode.
+
+        The two bounds are reported separately. A caller that overrides one and not the other used
+        to print "4.4.03 DEFAULT bounds" over a value it had passed in, which put a false statement
+        about the decode into every evidence file that captured the banner. A defaulted bound now
+        names whose bounds it is: the identified build's, or 4.4.03's where no build is
+        identified."""
+        import sys
+        whose = "this build's" if identified else "the 4.4.03"
+        if code_defaulted and data_defaulted:
+            which = ", %s own bounds" % whose if identified else ", 4.4.03 DEFAULT bounds"
+        elif code_defaulted:
+            which = ", code_start is %s default" % whose
+        elif data_defaulted:
+            which = ", data_start is %s default" % whose
+        else:
+            which = ""
+        msg = "cms-map: CMS %s image %s (code_start %#x, data_start %#x%s)" % (
+            self.build, os.path.basename(self.path), self.code_start, self.data_start, which)
+        want = BUILD_BOUNDS.get(self.build)
+        if self.build == "unknown":
+            msg += " -- build UNKNOWN (not in KNOWN_BUILDS): name the build in any claim"
+        elif want and (self.code_start, self.data_start) != want:
+            msg += (" -- WARNING: %s's own bounds are code_start %#x, data_start %#x; this decode "
+                    "covers a different region" % (self.build, want[0], want[1]))
+        print(msg, file=sys.stderr)
+
+    # ---------- decode ----------
+    def w(self, a):
+        return struct.unpack_from("<I", self.data, a)[0]
+
+    def _decode(self):
+        self.padding = []
+        a = self.code_start
+        end = min(self.data_start, len(self.data))
+        while a + 8 <= end:
+            w0, w1 = self.w(a), self.w(a + 4)
+            if w0 == 0 and w1 == 0:
+                self.padding.append(a)
+                a += 8
+                continue
+            btype = bits(w1, 29, 2)
+            commit = bits(w1, 31, 1)
+            if btype == 0:
+                if a + 16 > end:
+                    break
+                w2, w3 = self.w(a + 8), self.w(a + 12)
+                b = Bundle(a, 16, 0, commit)
+                b.ops.append(Op(a, "LSU", w3))
+                b.ops.append(Op(a, "ALU1", w2))
+                b.ops.append(Op(a, "ALU0", w1))
+                if commit:
+                    b.ops.append(Op(a, "BRU", w0))
+                else:
+                    b.imm32 = w0
+                b.commit2 = bool(bits(w3, 31, 1))
+                size = 16
+            elif btype == 1:
+                b = Bundle(a, 8, 1, commit)
+                b.ops.append(Op(a, "LSU", w1))
+                b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            elif btype == 2:
+                b = Bundle(a, 8, 2, commit)
+                alu0 = Op(a, "ALU0", w1)
+                b.ops.append(alu0)
+                if (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    b.imm32 = w0
+                    alu0.imm32 = w0
+                else:
+                    b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            else:
+                b = Bundle(a, 8, 3, commit)
+                b.ops.append(Op(a, "ALU0", w1))
+                b.ops.append(Op(a, "BRU", w0))
+                size = 8
+            # For the 128-bit form the ALU0 slot's imm32 is the low word.
+            if btype == 0 and b.imm32 is not None:
+                alu0 = b.slot("ALU0")
+                if alu0 and (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    alu0.imm32 = b.imm32
+            self.bundles[a] = b
+            self.order.append(a)
+            a += size
+
+    # ---------- indexes ----------
+    def _index(self):
+        self.xrefs = defaultdict(list)      # target addr -> [source addr]
+        self.const_refs = defaultdict(list)  # imm32 value -> [addr]
+        self.branches = []                  # (addr, Op)
+        self.calls = defaultdict(list)      # target -> [source]  (branch-with-link)
+        for a in self.order:
+            b = self.bundles[a]
+            if b.imm32 is not None:
+                self.const_refs[b.imm32].append(a)
+            for o in b.ops:
+                if o.slot == "BRU":
+                    self.branches.append((a, o))
+                    if o.target is not None:
+                        self.xrefs[o.target].append(a)
+                        if o.type == 4 and (o.cond & 1):
+                            self.calls[o.target].append(a)
+
+    # ---------- basic blocks ----------
+    def basic_blocks(self):
+        """Leaders: branch targets, and bundles following a branch."""
+        leaders = set([self.code_start])
+        for t in self.xrefs:
+            if t in self.bundles:
+                leaders.add(t)
+        for i, a in enumerate(self.order):
+            b = self.bundles[a]
+            if any(o.slot == "BRU" for o in b.ops) and i + 1 < len(self.order):
+                leaders.add(self.order[i + 1])
+        blocks = []
+        cur = None
+        for a in self.order:
+            if a in leaders:
+                if cur:
+                    blocks.append(cur)
+                cur = [a, a]
+            elif cur:
+                cur[1] = a
+        if cur:
+            blocks.append(cur)
+        return blocks
+
+    # ---------- formatting ----------
+    def fmt_op(self, o, syms=None):
+        if o.slot == "BRU":
+            if o.type == 4:
+                # Bit 0 is the link bit and no bit above it gates this type, so the name states
+                # that bit and `.cN` states a field the name does not determine.
+                nm = "call" if (o.cond & 1) else "br"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+            elif o.type == 5:
+                nm = "br." + BR_COND[o.cond]
+            elif o.type in (1, 3) and not o.ind:
+                return "ret." + BR_COND[o.cond] + (".b24" if o.b24 else "")
+            elif o.type == 0:
+                nm = "call.lr" if (o.cond & 1) else "ret"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+                return nm + (".b24" if o.b24 else "")
+            elif o.type in (6, 7):
+                nm = "br.%d.%s" % (o.type, BR_COND[o.cond])
+            else:
+                nm = "br.%d" % o.type
+            if o.b24:
+                nm += ".b24"
+            if o.ind:
+                if o.b7_22 == 0:
+                    reg = "%%lr%d" % (o.ra - 58) if 58 <= o.ra <= 63 else REGNAMES[o.ra]
+                    s = "%-10s %s" % ("ret" if nm == "br" else nm, reg)
+                else:
+                    _fb = form_b_target(o, self._modules()) if self._modules() else None
+                    if _fb is not None and _fb[1] is not None:
+                        _t = "0x%06x" % _fb[1]
+                        if syms and _fb[1] in syms:
+                            _t = "%s (0x%06x)" % (syms[_fb[1]], _fb[1])
+                        s = "%-10s %s   ; module %d, relative" % (nm + ".m", _t, _fb[0])
+                    else:
+                        s = "%-10s module=%d,slot=%d" % (
+                            nm + ".m", bits(o.word, 0, 23) >> 10, bits(o.word, 0, 23) & 0x3ff)
+                if o.b0:
+                    s += ",b0"
+                return s
+            tgt = "0x%06x" % o.target
+            if syms and o.target in syms:
+                tgt = "%s (0x%06x)" % (syms[o.target], o.target)
+            return "%-10s %s" % (nm, tgt)
+        if o.is_nop:
+            return "nop" + (".lsu" if o.slot == "LSU" else "")
+        name = opname(o.op, o.slot)
+        if (o.op & ~0x3) == 0x008 and o.slot in ("ALU0", "ALU1"):
+            return "%-10s %s,%s,%s,+%d" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                           REGNAMES[o.rb], 4 * (o.op & 3) + o.width)
+        _alt = OPNAMES_ALT.get((o.op, o.slot))
+        if _alt is not None and o.imm32 is None and getattr(o, _alt[0], None) == _alt[1]:
+            return "%-10s %s,%s,%s" % (_alt[2] + WIDTH_SUFFIX[o.width], REGNAMES[o.rd],
+                                       REGNAMES[o.ra], REGNAMES[o.rb])
+        if o.op in SR_BANK and o.imm32 is None and not (o.op in (0x1E0, 0x1E8) and o.type != 2):
+            bank, d = SR_BANK[o.op]
+            sfx = "" if bank == 0 else str(bank)
+            if d == "rd":
+                return "%-10s %s,sr%d" % ("rdsr" + sfx, REGNAMES[o.rd], o.ra)
+            if o.rd:
+                return "%-10s sr%d,%s,rd=%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb],
+                                                REGNAMES[o.rd])
+            return "%-10s sr%d,%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb])
+        if o.imm32 is not None:
+            return "%-10s %s,%s,0x%08x" % (name, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], o.imm32)
+        w = WIDTH_SUFFIX[o.width]
+        if o.slot == "LSU":
+            q = ""                      # the selector note is in the legend, not on the operand
+            if (o.op & 3) == 3:
+                imm = (o.rb << 2) | o.width
+                if o.op & 4:
+                    return "%-10s [sel%d:%d],%s%s" % (name, o.rd, imm,
+                                                      REGNAMES[o.ra], q)
+                return "%-10s %s,[sel%d:%d]%s" % (name, REGNAMES[o.rd], o.ra, imm, q)
+            if o.op & 4:
+                return "%-10s [%s],%s  ; sel=%d%s" % (name + w, REGNAMES[o.rb],
+                                                      REGNAMES[o.ra], o.rd, q)
+            return "%-10s %s,[%s]  ; sel=%d%s" % (name + w, REGNAMES[o.rd],
+                                                  REGNAMES[o.rb], o.ra, q)
+        if is_imm_form(o.op):
+            if (o.op & IMM32_MASK) == IMM32_VALUE:
+                if (o.slot == 'ALU1' and 0x180 <= o.op < 0x200 and o.type == 0
+                        and o.op not in ALU1_SEL_NON_MEMBER):
+                    return "%-10s %s,%s,%d" % (
+                        select_mnemonic(o.op, o.slot), REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+                return "%-10s %s,%s,<imm32 unavailable in %s>" % (
+                    name, REGNAMES[o.rd], REGNAMES[o.ra], o.slot)
+            if o.op in IMM8_ZERO_EXTEND:
+                return "%-10s %s,%s,0x%02x" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                               o.imm8)
+            return "%-10s %s,%s,%d%s" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                         sign_extend(o.imm8, 8),
+                                         "")                        # the extension note is in the legend
+        if (o.slot == 'ALU1' and o.op is not None and 0x180 <= o.op < 0x200
+                and (o.op & 3) == 0
+                and o.op not in ALU1_SEL_NON_MEMBER):
+            if o.type == 0:
+                return "%-10s %s,%s,%s" % (select_mnemonic(o.op, o.slot) + w, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], REGNAMES[o.rb])
+            name = format(o.op, "09b")
+        if (o.op & 3) in (1, 2):
+            return "%-10s %s,%s,{lo8=0x%02x}" % (name, REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+        return "%-10s %s,%s,%s" % (name + w, REGNAMES[o.rd], REGNAMES[o.ra],
+                                   REGNAMES[o.rb])
+
+    def listing(self, lo, hi, syms=None, words=None):
+        """Render the operations in [lo, hi), one per line.
+
+        `words` defaults to `LISTING_WORDS` and drops the raw 32-bit word column when false, which
+        is the form the published chapters paste. The address column stays either way: it is the
+        key every line is looked up by.
+        """
+        wd = LISTING_WORDS if words is None else words
+        out = []
+        for a in self.order:
+            if a < lo:
+                continue
+            if a >= hi:
+                break
+            b = self.bundles[a]
+            if syms and a in syms:
+                out.append("\n%s:" % syms[a])
+            elif a in self.xrefs:
+                xr = self.xrefs[a]
+                out.append("\n  loc_%06x:   ; xrefs: %s%s" % (
+                    a, " ".join("%06x" % s for s in xr[:6]),
+                    (" (+%d more; %d total)" % (len(xr) - 6, len(xr))) if len(xr) > 6 else ""))
+            for o in b.ops:
+                if o.is_nop:
+                    continue
+                txt = self.fmt_op(o, syms)
+                out.append("%06x  %-5s %08x  %s" % (a, o.slot, o.word, txt) if wd
+                           else "%06x  %-5s %s" % (a, o.slot, txt))
+            if b.imm32 is not None and not any(o.imm32 for o in b.ops):
+                out.append("%06x  imm            0x%08x" % (a, b.imm32) if wd
+                           else "%06x  imm  0x%08x" % (a, b.imm32))
+        return "\n".join(out)
+
+    def _modules(self):
+        """The module table for THIS build, or None where none is known.
+
+        Cached: `fmt_op` is called once per rendered site and the table is a file read.
+        `MODULE_TABLE` is 4.4.03's address and `module_table` refuses to default for any
+        other build, so a 4.5.2 listing falls back to the corrected raw fields rather
+        than resolving against another build's module positions.
+        """
+        if not hasattr(self, "_mod_cache"):
+            try:
+                self._mod_cache = module_table(self) or None
+            except Exception:                      # noqa: BLE001 -- no table is a valid answer
+                self._mod_cache = None
+        return self._mod_cache
+
+    # ---------- data helpers ----------
+    def cstr(self, a, maxlen=200):
+        if not (0 <= a < len(self.data)):
+            return None
+        e = self.data.find(b"\0", a)
+        if e < 0 or e - a > maxlen:
+            return None
+        s = self.data[a:e]
+        try:
+            s = s.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        # debug strings routinely end in \n, and some embed \t
+        return s if s and all(32 <= ord(c) < 127 or c in "\n\t\r" for c in s) else None
+
+    def find_u32(self, value):
+        pat = struct.pack("<I", value)
+        return [m.start() for m in re.finditer(re.escape(pat), self.data)]
+
+
+# Mnemonics, embedded. The opcode space is slot-dependent -- 0x050 is `ld` in the LSU
+# and an address computation in ALU1 -- so a name is only valid for the slot it was
+# established in. OPNAMES is the slot-independent fallback, and it carries an opcode
+# only where every slot that uses it agrees: a name leaked into a slot it was never
+# established for asserts semantics nothing here supports.
+OPNAMES_SLOT = {
+    (0x008, 'ALU0'): 'addk', (0x008, 'ALU1'): 'addk', (0x008, 'LSU'): 'probe_x86',
+    (0x009, 'ALU0'): 'addk', (0x009, 'ALU1'): 'addk', (0x00a, 'ALU0'): 'addk',
+    (0x00a, 'ALU1'): 'addk', (0x00b, 'ALU0'): 'addk', (0x00b, 'ALU1'): 'addk',
+    (0x010, 'LSU'): 'xlate_x86', (0x018, 'LSU'): 'probe_x86_2', (0x021, 'ALU0'): 'cmpacc_f1',
+    (0x021, 'ALU1'): 'cmpacc_f1', (0x023, 'ALU0'): 'cmpacci', (0x023, 'ALU1'): 'cmpacci',
+    (0x03b, 'LSU'): 'nop.lsu', (0x040, 'LSU'): 'ld_2', (0x043, 'LSU'): 'ldi_2',
+    (0x044, 'LSU'): 'st', (0x047, 'LSU'): 'sti', (0x048, 'ALU1'): 'scaled_index2',
+    (0x050, 'ALU1'): 'scaled_index', (0x050, 'LSU'): 'ld', (0x053, 'ALU1'): 'scaled_indexi',
+    (0x053, 'LSU'): 'ldi', (0x054, 'LSU'): 'st_2', (0x058, 'ALU1'): 'scaled_index8',
+    (0x058, 'LSU'): 'ld_hi', (0x060, 'ALU0'): 'rdsr', (0x060, 'ALU1'): 'rdsr',
+    (0x068, 'ALU1'): 'wrsr', (0x06b, 'ALU1'): 'wrsri', (0x080, 'LSU'): 'ldf64',
+    (0x088, 'ALU1'): 'sar', (0x089, 'ALU1'): 'sar_f1', (0x08a, 'ALU1'): 'sar_f2',
+    (0x08b, 'ALU1'): 'sari', (0x08b, 'LSU'): 'ldi_3', (0x08c, 'ALU1'): 'sar.c',
+    (0x08f, 'LSU'): 'sti_2', (0x090, 'ALU1'): 'shl', (0x090, 'LSU'): 'ldf',
+    (0x091, 'ALU1'): 'shl_f1', (0x092, 'ALU1'): 'shl_f2', (0x093, 'ALU1'): 'shli',
+    (0x094, 'ALU1'): 'shl.c', (0x094, 'LSU'): 'stf', (0x095, 'ALU1'): 'shl_f1.c',
+    (0x096, 'ALU1'): 'shl_f2.c', (0x097, 'ALU1'): 'shli.c', (0x098, 'ALU1'): 'shr',
+    (0x098, 'LSU'): 'ldf_2', (0x099, 'ALU1'): 'shr_f1', (0x09a, 'ALU1'): 'shr_f2',
+    (0x09b, 'ALU1'): 'shri', (0x09c, 'ALU1'): 'shr.c', (0x09c, 'LSU'): 'stf_2',
+    (0x09f, 'ALU1'): 'shri.c', (0x0a0, 'ALU1'): 'rol', (0x0a1, 'ALU1'): 'rol_f1',
+    (0x0a3, 'ALU1'): 'roli', (0x0a4, 'ALU1'): 'rol.c', (0x0a9, 'ALU1'): 'ror_f1',
+    (0x0aa, 'ALU1'): 'ror_f2', (0x0ab, 'ALU1'): 'rori', (0x0ac, 'ALU1'): 'ror.c',
+    (0x0b0, 'ALU1'): 'rcl', (0x0b4, 'ALU1'): 'rcl.c', (0x0b8, 'ALU1'): 'rcr',
+    (0x0bc, 'ALU1'): 'rcr.c', (0x0c6, 'ALU0'): 'inc16.c', (0x0c6, 'ALU1'): 'inc16.c',
+    (0x0c7, 'ALU0'): 'inc32.c', (0x0c7, 'ALU1'): 'inc32.c', (0x0c8, 'ALU0'): 'zxtb',
+    (0x0d1, 'ALU0'): 'shl1s_f1', (0x0d2, 'ALU0'): 'shl1s_f2', (0x0d3, 'ALU0'): 'shl1s',
+    (0x0d5, 'ALU0'): 'shl1s_f1.c', (0x0d6, 'ALU0'): 'shl1s_f2.c', (0x0d7, 'ALU0'): 'shl1s.c',
+    (0x0e0, 'ALU1'): 'rdsr1', (0x0f6, 'ALU0'): 'dec16.c', (0x0f7, 'ALU0'): 'dec32.c',
+    (0x100, 'ALU0'): 'add', (0x100, 'ALU1'): 'add', (0x101, 'ALU0'): 'add',
+    (0x101, 'ALU1'): 'add', (0x102, 'ALU0'): 'add', (0x102, 'ALU1'): 'add',
+    (0x103, 'ALU0'): 'addi', (0x103, 'ALU1'): 'addi', (0x104, 'ALU0'): 'add.c',
+    (0x104, 'ALU1'): 'add.c', (0x105, 'ALU0'): 'add.c', (0x106, 'ALU1'): 'add.c',
+    (0x107, 'ALU0'): 'addi.c', (0x107, 'ALU1'): 'addi.c', (0x10c, 'ALU0'): 'adc.c',
+    (0x10c, 'ALU1'): 'adc.c', (0x110, 'ALU1'): 'andn', (0x118, 'ALU0'): 'xor',
+    (0x118, 'ALU1'): 'xor', (0x119, 'ALU0'): 'xor_f1', (0x119, 'ALU1'): 'xor_f1',
+    (0x11a, 'ALU1'): 'xor_f2', (0x11b, 'ALU0'): 'xori', (0x11b, 'ALU1'): 'xori',
+    (0x11c, 'ALU0'): 'xor.c', (0x11c, 'ALU1'): 'xor.c', (0x120, 'ALU0'): 'and',
+    (0x120, 'ALU1'): 'and', (0x121, 'ALU0'): 'and_f1', (0x121, 'ALU1'): 'and_f1',
+    (0x122, 'ALU0'): 'and_f2', (0x122, 'ALU1'): 'and_f2', (0x123, 'ALU0'): 'andi',
+    (0x123, 'ALU1'): 'andi', (0x124, 'ALU0'): 'and.c', (0x124, 'ALU1'): 'and.c',
+    (0x125, 'ALU0'): 'and_f1.c', (0x125, 'ALU1'): 'and_f1.c', (0x127, 'ALU0'): 'andi.c',
+    (0x127, 'ALU1'): 'andi.c', (0x128, 'ALU0'): 'sbb', (0x128, 'ALU1'): 'sbb',
+    (0x12c, 'ALU0'): 'sbb.c', (0x12c, 'ALU1'): 'sbb.c', (0x130, 'ALU0'): 'sub_2',
+    (0x130, 'ALU1'): 'sub_2', (0x133, 'ALU0'): 'subi_2', (0x133, 'ALU1'): 'subi_2',
+    (0x134, 'ALU0'): 'sub_2.c', (0x134, 'ALU1'): 'sub_2.c', (0x135, 'ALU0'): 'sub_f1.c',
+    (0x135, 'ALU1'): 'sub_f1.c', (0x136, 'ALU0'): 'sub_f2.c', (0x136, 'ALU1'): 'sub_f2.c',
+    (0x137, 'ALU0'): 'subi_2.c', (0x137, 'ALU1'): 'subi_2.c', (0x138, 'ALU0'): 'or',
+    (0x138, 'ALU1'): 'or', (0x139, 'ALU0'): 'or_f1', (0x139, 'ALU1'): 'or_f1',
+    (0x13a, 'ALU0'): 'or_f2', (0x13a, 'ALU1'): 'or_f2', (0x13b, 'ALU0'): 'ori',
+    (0x13b, 'ALU1'): 'ori', (0x13c, 'ALU0'): 'or.c', (0x13c, 'ALU1'): 'or.c',
+    (0x13f, 'ALU0'): 'ori.c', (0x13f, 'ALU1'): 'ori.c', (0x148, 'ALU0'): 'nop.2',
+    (0x148, 'ALU1'): 'nop.2', (0x14b, 'ALU0'): 'nop', (0x14b, 'ALU1'): 'nop',
+    (0x160, 'ALU0'): 'rdsr2', (0x160, 'ALU1'): 'rdsr2', (0x163, 'ALU0'): 'andi_2.c',
+    (0x163, 'ALU1'): 'andi_2.c', (0x170, 'ALU0'): 'sub', (0x170, 'ALU1'): 'sub',
+    (0x171, 'ALU0'): 'sub_f1', (0x171, 'ALU1'): 'sub_f1', (0x172, 'ALU0'): 'sub_f2',
+    (0x172, 'ALU1'): 'sub_f2', (0x173, 'ALU0'): 'subi', (0x173, 'ALU1'): 'subi',
+    (0x174, 'ALU1'): 'sub_b26.c', (0x183, 'ALU0'): 'addil', (0x19b, 'ALU0'): 'xoril',
+    (0x1a0, 'ALU1'): 'sel_2.c2', (0x1a3, 'ALU0'): 'andil', (0x1a3, 'ALU1'): 'sel_2.c2',
+    (0x1a7, 'ALU0'): 'andil.c', (0x1a8, 'ALU1'): 'sel.c2', (0x1ab, 'ALU1'): 'sel.c2',
+    (0x1b0, 'ALU1'): 'sel_2.c3', (0x1b3, 'ALU0'): 'subil_2', (0x1b3, 'ALU1'): 'sel_2.c3',
+    (0x1b7, 'ALU0'): 'subil_2.c', (0x1bb, 'ALU0'): 'oril', (0x1e0, 'ALU1'): 'rdsr3',
+    (0x1e3, 'ALU0'): 'andil_2.c', (0x1f3, 'ALU0'): 'subil',
+}
+
+OPNAMES = {
+    0x009: 'addk', 0x00a: 'addk', 0x00b: 'addk', 0x023: 'cmpacci', 0x047: 'sti',
+    0x048: 'scaled_index2', 0x068: 'wrsr', 0x08f: 'sti_2', 0x092: 'shl_f2', 0x095: 'shl_f1.c',
+    0x096: 'shl_f2.c', 0x097: 'shli.c', 0x099: 'shr_f1', 0x09b: 'shri', 0x0a1: 'rol_f1',
+    0x0a3: 'roli', 0x0a4: 'rol.c', 0x0a9: 'ror_f1', 0x0aa: 'ror_f2', 0x0ab: 'rori',
+    0x0ac: 'ror.c', 0x0c6: 'inc16.c', 0x0c7: 'inc32.c', 0x0d1: 'shl1s_f1', 0x0d2: 'shl1s_f2',
+    0x0d3: 'shl1s', 0x0d5: 'shl1s_f1.c', 0x0d6: 'shl1s_f2.c', 0x0d7: 'shl1s.c', 0x0f6: 'dec16.c',
+    0x0f7: 'dec32.c', 0x100: 'add', 0x101: 'add', 0x102: 'add', 0x103: 'addi', 0x104: 'add.c',
+    0x105: 'add.c', 0x106: 'add.c', 0x107: 'addi.c', 0x10c: 'adc.c', 0x118: 'xor',
+    0x119: 'xor_f1', 0x11a: 'xor_f2', 0x11b: 'xori', 0x11c: 'xor.c', 0x120: 'and',
+    0x121: 'and_f1', 0x122: 'and_f2', 0x123: 'andi', 0x124: 'and.c', 0x125: 'and_f1.c',
+    0x127: 'andi.c', 0x128: 'sbb', 0x12c: 'sbb.c', 0x130: 'sub_2', 0x133: 'subi_2',
+    0x134: 'sub_2.c', 0x135: 'sub_f1.c', 0x136: 'sub_f2.c', 0x137: 'subi_2.c', 0x138: 'or',
+    0x139: 'or_f1', 0x13a: 'or_f2', 0x13b: 'ori', 0x13c: 'or.c', 0x13f: 'ori.c', 0x148: 'nop.2',
+    0x14b: 'nop', 0x160: 'rdsr2', 0x163: 'andi_2.c', 0x170: 'sub', 0x171: 'sub_f1',
+    0x172: 'sub_f2', 0x173: 'subi', 0x174: 'sub_b26.c', 0x183: 'addil', 0x1a0: 'sel_2.c2',
+    0x1a7: 'andil.c', 0x1a8: 'sel.c2', 0x1ab: 'sel.c2', 0x1b0: 'sel_2.c3', 0x1b7: 'subil_2.c',
+    0x1e0: 'rdsr3',
+}
+
+# A second name for a pair whose sites are two operations, selected by a field
+# rather than by the opcode: {(opcode, slot): (field, value, name)}.
+OPNAMES_ALT = {
+    (0x068, 'ALU1'): ('type', 0, 'divstep'),
+}
+
+LISTING_WORDS = True
+
+
+def opname(op, slot=None):
+    """Mnemonic for an opcode in a slot, or its 9-bit binary spelling."""
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op) or format(op, "09b")
+
+
+def named(op, slot=None):
+    """The established mnemonic, or None when this project has not named the opcode.
+
+        nm = named(o.op, o.slot)
+        if nm is None:
+            ...            # unnamed: this predicate cannot answer. Decide, do not fall through.
+        elif nm.startswith("add"):
+            ...
+    """
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op)
+
+
+IMM8_ZERO_EXTEND = frozenset([0x0CB])
+
+
+def select_mnemonic(op, slot):
+    """The mnemonic the select family's two render branches print for `op` in `slot`.
+
+    ONE COPY OF THE CHOICE, read by both branches of `fmt_op` and by the clause over
+    them. The fallback is the raw 3-bit class, `sel.cK`; where the database holds a
+    name for the pair, that name prints instead. `0x1a0` is the one pair that has one
+    today, and before this function existed its 715 register-form sites printed
+    `sel.c2` -- identical to `0x1a8`, the opcode one bit away whose separateness is
+    the entire content of the name.
+
+    THE SPECIAL-REGISTER PAIRS ARE EXCLUDED FROM THE NAME, not from the family.
+    `0x1e0` and `0x1e8` reach these branches only at the `Op.type` values where the
+    type field says they are NOT the special-register move their record names, so
+    `rdsr3` describes a different operation from the site in hand and only the class
+    spelling may print. Taking the record's name here would have relabeled 28 sites
+    `rdsr3` with no evidence reaching any of them.
+    """
+    cls = "sel.c%d" % ((op >> 4) & 7)
+    if op in SR_BANK:
+        return cls
+    return named(op, slot) or cls
+
+
+MODULE_TABLE = 0x18A800
+
+
+def module_table(img, addr=None):
+    """[(start, end)] for the separately-based code modules, read from the table at `addr`.
+
+    `addr` defaults to MODULE_TABLE only for a 4.4.03 image; any other build must pass its own
+    table address, because 4.4.03's module positions read on another build are another build's
+    code (a 4.4.03 module address was once cited as a 4.5.2 writer site).
+
+    Still PASS it rather than expecting a default: 4.4.03's positions read on another build are
+    another build's code, and only the address is established.
+
+    Rows are u32 pairs at stride 8. Reading stops at the first row that does not continue the
+    chain -- each module's `start` equals the previous row's `end` -- so a wrong `addr` yields
+    fewer than two rows and RAISES rather than returning a plausible table. On 4.4.03 the
+    chain is five rows, 0x17deb0-0x1811a0, the one 13,040-byte window of the code segment that
+    holds no direct branch target.
+
+    An `addr` INSIDE the table would read a valid-looking suffix of it, so it also raises when
+    the row before `addr` chains into the first row read -- `addr` must be the table's head.
+    """
+    if addr is None:
+        if getattr(img, "build", "4.4.03") != "4.4.03":   # an Image subclass/stub without .build keeps the old default
+            raise ValueError("module_table: MODULE_TABLE (0x%x) is 4.4.03's; this image is CMS %s -- pass its "
+                             "table address"
+                             % (MODULE_TABLE, img.build))
+        addr = MODULE_TABLE
+    head = addr
+    rows = []
+    while addr + 8 <= len(img.data):
+        s = int.from_bytes(img.data[addr:addr + 4], "little")
+        e = int.from_bytes(img.data[addr + 4:addr + 8], "little")
+        if not (CODE_START <= s < e <= DATA_START) or (rows and s != rows[-1][1]):
+            break
+        rows.append((s, e))
+        addr += 8
+    if len(rows) < 2:
+        raise ValueError("no chained module table at 0x%x (%d rows) -- wrong build or address. "
+                         "A build need not HAVE one: 4.5.2 is packed and its modules are its "
+                         "unpacker's records: a list of (start, end) pairs rather than a "
+                         "table in the image. Pass that list as `table=`"
+                         % (head, len(rows)))
+    if head >= 8:
+        ps = int.from_bytes(img.data[head - 8:head - 4], "little")
+        pe = int.from_bytes(img.data[head - 4:head], "little")
+        if CODE_START <= ps < pe == rows[0][0]:
+            raise ValueError("0x%x is inside a module table, not its head (row before it chains)"
+                             % head)
+    return rows
+
+
+def form_b_target(o, table):
+    """(module, target) for a module-relative branch, or None if `o` is not one."""
+    if o.slot != "BRU" or not o.ind or not o.b7_22:
+        return None
+    off = bits(o.word, 0, 23)
+    k = off >> 10
+    if k >= len(table):
+        raise ValueError("form-B branch at 0x%x names module %d of %d" % (o.addr, k, len(table)))
+    return k, table[k][0] + (off & 0x3FF) * 8
+
+
+import collections
+
+
+class NotFound(Exception):
+    """A structure this map needs is not in the image, named rather than defaulted."""
+
+
+def _word_addr(img, mol, op):
+    """The address of an op's own word, which `Op.addr` does not give -- it gives the molecule's.
+
+    An ambiguous match raises: two identical words in one molecule would make a patch address a
+    guess, and a guessed patch address is how a store lands somewhere nobody looked.
+    """
+    b = img.bundles[mol]
+    hits = [mol + 4 * i for i in range(b.size // 4)
+            if struct.unpack_from('<I', img.data, mol + 4 * i)[0] == op.word]
+    if len(hits) != 1:
+        raise NotFound('op %s in the molecule at 0x%06x matches %d of its words'
+                       % (img.fmt_op(op).strip(), mol, len(hits)))
+    return hits[0]
+
+
+def _slot(img, mol, name):
+    for o in img.bundles[mol].ops:
+        if o.slot == name:
+            return o
+    return None
+
+
+def locate(img):
+    """{field: (address, how it was found)} for the structures the patches install into."""
+    out = {}
+    mols = sorted(img.bundles)
+
+    # 1. THE BRACKET. A molecule whose imm32 is a vendor-range leaf number and whose ALU0 compares
+    #    the guest's own register against it. That pair is what rejects an out-of-range leaf.
+    cands = [a for a in mols
+             if img.bundles[a].imm32 is not None
+             and (img.bundles[a].imm32 & 0xffff0000) == 0x80860000
+             and any('subil' in img.fmt_op(o) or 'subi' in img.fmt_op(o)
+                     for o in img.bundles[a].ops if o.slot == 'ALU0')]
+    if not cands:
+        raise NotFound('no molecule compares a register against a vendor-range leaf constant')
+    # A single constant is too weak an anchor: vendor-range numbers are compared in several places
+    # and the largest of them picked a routine 10 KB away on 4.5.2. The dispatch compares a PAIR --
+    # the range's base and its top -- within a few molecules of each other, and takes a branch
+    # between them. That pair is the anchor.
+    pair = None
+    for lo in cands:
+        if img.bundles[lo].imm32 & 0xffff:
+            continue                                    # the base leaf has a zero low half
+        for hi_ in cands:
+            if 0 < hi_ - lo <= 0x40 or 0 < lo - hi_ <= 0x40:
+                if img.bundles[hi_].imm32 > img.bundles[lo].imm32:
+                    pair = (lo, hi_)
+                    break
+        if pair:
+            break
+    if pair is None:
+        raise NotFound('no pair of vendor-range constants within 0x40 of each other')
+    leaf0, brk = pair
+    out['bracket'] = (brk, 'the imm32 0x%08x, paired with the range base 0x%08x %d bytes away'
+                      % (img.bundles[brk].imm32, img.bundles[leaf0].imm32, abs(brk - leaf0)))
+    out['vendor_leaf0'] = (leaf0, 'the range base 0x%08x of that pair' % img.bundles[leaf0].imm32)
+
+    # 2. THE QUARTER LOADS. Four molecules in a row, each with one LSU load at the same selector,
+    #    writing four distinct registers. Nothing else in the handler has that shape.
+    quarters = None
+    for i in range(len(mols) - 3):
+        run = mols[i:i + 4]
+        lsus = [_slot(img, a, 'LSU') for a in run]
+        if any(o is None or 'ld ' not in img.fmt_op(o) for o in lsus):
+            continue
+        if len({o.ra for o in lsus}) != 1:          # one selector across all four
+            continue
+        if len({o.rd for o in lsus}) != 4:          # four distinct destinations
+            continue
+        # within the dispatch's own reach of the anchor, so a run of four loads elsewhere in the
+        # image cannot be picked -- which is what happened when the test was only "after it"
+        if not (min(leaf0, brk) < run[0] <= max(leaf0, brk) + 0x200):
+            continue
+        quarters = (run, lsus)
+        break
+    if quarters is None:
+        raise NotFound('no run of four consecutive same-selector loads to four registers')
+    run, lsus = quarters
+    for o, a in zip(lsus, run):
+        out['quarter_r%d' % o.rd] = (_word_addr(img, a, o),
+                                     'load %d of 4 at sel=%d, into %%r%d' % (run.index(a) + 1,
+                                                                             o.ra, o.rd))
+
+    # 3. THE TABLE BASE. The `addil %rX,%zero,imm` nearest before the quarters whose immediate
+    #    points into the data region -- the register the address arithmetic starts from.
+    base = None
+    for a in reversed([x for x in mols if x < run[0]]):
+        alu0 = _slot(img, a, 'ALU0')
+        # The immediate must be INSIDE the image and the addil must read %zero. Without both, this
+        # picked `addil %r60,%r0,0x7f7a0000` -- an index bias, not a table base, and above every
+        # address in the image.
+        hi_img = max(mols) + 0x10000
+        if alu0 is not None and 'addil' in img.fmt_op(alu0) and 'zero' in img.fmt_op(alu0) \
+           and img.bundles[a].imm32 is not None \
+           and img.data_start <= img.bundles[a].imm32 <= hi_img:
+            base = a
+            break
+    if base is None:
+        raise NotFound('no addil of a data-region constant before the quarter loads')
+    out['vendor_base'] = (base, 'addil of 0x%08x, the nearest before the quarters'
+                          % img.bundles[base].imm32)
+
+    # 4. THE SCRATCH SITE. The molecule just before the address arithmetic whose ALU slots are both
+    #    nops, which is also where the dispatchers converge -- room for one op before the loads
+    #    overwrite the guest's registers.
+    conv = None
+    for a in reversed([x for x in mols if x < run[0]]):
+        ops = img.bundles[a].ops
+        alus = [o for o in ops if o.slot in ('ALU0', 'ALU1')]
+        if alus and all(o.is_nop for o in alus) and not any(o.slot == 'LSU' for o in ops):
+            conv = a
+            break
+    if conv is None:
+        raise NotFound('no all-nop ALU molecule before the quarter loads')
+    out['scratch_alu'] = (conv, 'both ALU slots nop, immediately before the address arithmetic')
+
+    # 5. THE DEAD LSU SLOTS, from the bracket to the end of the handler's run of molecules.
+    hi = run[-1] + 0x80
+    dead = [_word_addr(img, a, _slot(img, a, 'LSU')) for a in mols
+            if brk <= a <= hi and _slot(img, a, 'LSU') is not None
+            and _slot(img, a, 'LSU').is_nop]
+    if not dead:
+        raise NotFound('no dead LSU slot between the bracket and the handler end')
+    out['dead_lsu'] = (dead, '%d nop.lsu words in 0x%06x-0x%06x' % (len(dead), brk, hi))
+
+    # 6. THE OTHER DISPATCHERS' BASES: `addil` immediates equal to each other, after the quarters.
+    after = [a for a in mols if run[-1] < a <= hi and img.bundles[a].imm32 is not None
+             and img.bundles[a].imm32 >= img.data_start]
+    seen = {}
+    for a in after:
+        seen.setdefault(img.bundles[a].imm32, []).append(a)
+    pair = [v for v in seen.values() if len(v) >= 2]
+    if pair:
+        out['other_bases'] = (sorted(pair[0]), 'two molecules sharing the immediate 0x%08x'
+                              % img.bundles[pair[0][0]].imm32)
+    return out
+
+
+LSU_HDR = 0xe0000000        # bits 29-31 belong to the molecule, not to the operation
+_FIELDS = (0x1ff << 20) | (0x3f << 14) | (0x3f << 8) | (0x3f << 2)   # op, rd, ra, rb
+
+
+def _lsu_fields(word, op, rd, ra, rb):
+    """`word` with the LSU operation fields replaced, its molecule header bits kept.
+
+    Keeping bits 29-31 from the word being REPLACED is what makes this exact: taking them from the
+    donor store instead produced a word one bit off, because the donor sits in a 16-byte molecule
+    and the cell being patched is the second word of an 8-byte one.
+    """
+    return (word & LSU_HDR) | (op << 20) | (rd << 14) | (ra << 8) | (rb << 2) \
+        | (word & ~(LSU_HDR | _FIELDS))
+
+
+def displacements(img, m=None):
+    """{residue: register} -- which register reaches `A = residue mod 16`, from the image's own words.
+
+    The quarter-load block computes three displacements off the base register before the loads:
+    `addi %r40,%r34,4`, `addi %r38,%r34,8`, `addi %r39,%r34,12` at `A = 0x0a8490`-`0x0a8498` in
+    4.5.2. The base register itself reaches residue 0. Reading them here rather than naming the
+    registers keeps the mapping valid on a build that assigns different ones.
+    """
+    if m is None:
+        m = locate(img)
+    base = _slot(img, m['quarter_r0'][0] & ~7, 'LSU')
+    if base is None or base.rb is None:
+        raise NotFound('the first quarter load does not name an address register')
+    out = {0: base.rb}
+    lo = m['quarter_r0'][0] - 0x20
+    for a in sorted(x for x in img.bundles if lo <= x <= m['quarter_r3'][0]):
+        for o in img.bundles[a].ops:
+            if o.is_nop or not o.slot.startswith('ALU'):
+                continue
+            t = img.fmt_op(o).strip()
+            if not t.startswith('addi ') or o.ra != base.rb or o.rd in (62, 63):
+                continue
+            d = o.imm8
+            if d in (4, 8, 12) and d not in out:
+                out[d] = o.rd
+    return out
+
+
+def bru_jump(img, target):
+    """An unconditional direct branch to `target`, composed from a donor branch in this image.
+
+    The condition encoding for a plain jump is not typed here. A donor is any branch word the
+    disassembler renders as exactly `br <hex>` -- direct, unconditional -- and the composed word
+    keeps that donor's type, condition and indirect bit and carries the new target. So the word
+    installed is a word this build already executes, with one field moved, which is the same
+    discipline the store and read patches use.
+    """
+    if target % 8:
+        raise NotFound('a branch target must be molecule-aligned; 0x%06x is not' % target)
+    donors = collections.Counter()
+    for a in sorted(img.bundles):
+        o = _slot(img, a, 'BRU')
+        if o is None or o.ind or o.target is None:
+            continue
+        if re.match(r'^br\s+0x[0-9a-f]+$', img.fmt_op(o).strip()):
+            donors[(o.type, o.cond, o.b24)] += 1
+    if not donors:
+        raise NotFound('no unconditional direct branch in the image to take the encoding from')
+    (btype, cond, b24), n = donors.most_common(1)[0]
+    word = encode('BRU', btype, cond=cond, b24=b24, ind=0, target=target)
+    back = Op(0, 'BRU', word)
+    if back.ind or back.target != target or back.cond != cond or back.type != btype:
+        raise NotFound('the composed branch 0x%08x does not decode back to br 0x%06x'
+                       % (word, target))
+    return word, ('an unconditional direct branch, its encoding taken from the %d word(s) this '
+                  'image renders as a plain jump' % n)
+
+
+def patches(img, residue=None, partial=False):
+    """{patch: (cell, stock word, planted word, how)} -- every word derived from this image.
+
+    The planted words were twelve literals in the wrapper. None of them is a constant of nature:
+    the store patch is the handler's OWN store operation moved onto a quarter load's cell, the
+    read patch is a quarter load with one field changed, and the reader's branch is the reject
+    branch aimed one molecule on. So each is built from words this image already contains.
+
+    EACH PATCH IS DERIVED IN ITS OWN STEP, and the ones needing no borrowed operation come first.
+    The store patch is the only one that needs a store to copy, and on CMS 4.4.0#3 there is none
+    in the handler -- which used to abort the whole derivation and report nothing about the other
+    three, including the reader, whose branch needs no donor at all. With `partial`, a missing
+    structure is recorded against its own patch and the rest still derive; the default raises, which
+    is what the shell wrapper and the published gate read.
+    """
+    m = locate(img)
+    out = {}
+    missing = {}
+
+    def step(name, fn):
+        try:
+            out[name] = fn()
+        except NotFound as e:
+            if not partial:
+                raise
+            missing[name] = str(e)
+
+    # CMSREAD first: it borrows nothing, so no other patch's absence can hide it.
+    step('cmsread', lambda: _patch_cmsread(img, m))
+    # READ: the first quarter's load keeps its registers and changes its selector
+    step('read', lambda: _patch_read(img, m))
+    # BRACKET: the range top raised so the index can leave the table
+    step('bracket', lambda: _patch_bracket(img, m))
+    step('write', lambda: _patch_write(img, m, residue, out))
+    if missing:
+        out['missing'] = missing
+    return out
+
+
+def _patch_write(img, m, residue, out):
+    # a store to borrow the operation from: the handler saves its own registers with one
+    donor = None
+    for a in sorted(img.bundles):
+        o = _slot(img, a, 'LSU')
+        if o is not None and 'st ' in img.fmt_op(o) and m['bracket'][0] - 0x80 <= a < m['bracket'][0]:
+            donor = o
+            break
+    if donor is None:
+        raise NotFound('no store in the handler to take the store operation from')
+
+    # WRITE: the second quarter's load becomes a store of the guest's own register to the entry
+    cell = m['quarter_r3'][0]
+    ld3 = struct.unpack_from('<I', img.data, cell)[0]
+    # THE ADDRESS REGISTER DECIDES WHICH 4-BYTE RESIDUE THE STORE REACHES, and it is a field in this
+    # word rather than a property of the primitive. The handler computes its own displacements at
+    # `addi %r40,%r34,4`, `addi %r38,%r34,8` and `addi %r39,%r34,12`, so %r34 reaches `A = 0 mod 16`,
+    # %r40 reaches `4 mod 16`, %r38 `8 mod 16` and %r39 `12 mod 16`. Taking the register from the
+    # FIRST quarter's load instead moves it off the cell's own register and pins every patch to
+    # offset 0 -- which is what supported the since-withdrawn reading that the primitive reaches
+    # one word per 16-byte line.
+    #
+    # The default is the cell's OWN register, so the patch reaches the word it replaces. `residue`
+    # selects another, and each register is read off the image's own displacement words rather than
+    # named here.
+    q3 = _slot(img, cell & ~7, 'LSU')
+    if q3 is None or q3.rb is None:
+        raise NotFound('the second quarter load does not name an address register')
+    disp = displacements(img, m)
+    # THE DEFAULT STAYS 0, which is the residue every plant that has landed used. Residue 4, 8 and
+    # 12 are derived here and have never been written on hardware, so making one of them the
+    # default would change every existing plant on the strength of a static decode.
+    want = residue if residue is not None else 0
+    if want not in disp:
+        raise NotFound('no displacement register reaches A = %d mod 16; the image has %s'
+                       % (want, sorted(disp)))
+    addr_reg = disp[want]
+    assert disp.get(4) == q3.rb, \
+        'residue 4 should be the cell own register %%r%s, and the displacement words give %%r%s' % (
+            q3.rb, disp.get(4))
+    out['write_residues'] = dict(
+        (r, _lsu_fields(ld3, donor.op, 28, 3, g)) for r, g in sorted(disp.items()))
+    return (cell, ld3, _lsu_fields(ld3, donor.op, 28, 3, addr_reg),
+            "the handler's own store operation, value %%r3, address %%r%d reaching "
+            'A = %d mod 16, selector 28' % (addr_reg, want))
+
+
+def _patch_read(img, m):
+    # the first quarter's load keeps its registers and changes its selector
+    cell = m['quarter_r0'][0]
+    ld0 = struct.unpack_from('<I', img.data, cell)[0]
+    return (cell, ld0, (ld0 & ~(0x3f << 8)) | (16 << 8),
+            'the same load with its selector field moved to 16')
+
+
+def _patch_bracket(img, m):
+    # the range top raised so the index can leave the table
+    cell = m['bracket'][0]
+    brk = struct.unpack_from('<I', img.data, cell)[0]
+    return (cell, brk, 0x9085ffff,
+            'the measured widened top; the only value here not derived from the image')
+
+
+def _patch_cmsread(img, m):
+    # the bracket's own reject branch, aimed one molecule on so it falls through.
+    # The handler brackets the leaf twice -- against the range top and against the range base --
+    # and each comparison's molecule is followed by a molecule whose branch slot rejects to the
+    # SAME address. That pairing is the structure: one reject branch is not distinctive, two with
+    # one target between a pair of range constants are. Replacing the top's reject with a jump to
+    # the base's own molecule skips the range check, and the quarters then load from wherever the
+    # index points, with nothing stored. This patch was twelve hand-typed hex digits in the
+    # wrapper.
+    brk, leaf0 = m['bracket'][0], m['vendor_leaf0'][0]
+    mols = sorted(img.bundles)
+    rejects = []
+    # THE REJECT IS THE FIRST DIRECT BRANCH AFTER THE CONSTANT, WITHIN FOUR MOLECULES, not the
+    # branch slot of the very next one. On CMS 4.4.03 the range base at 0x0a6870 is followed by a
+    # molecule with no branch slot at all and its reject sits two on, at 0x0a6880 -- so a
+    # next-molecule rule finds the top's reject and misses the base's, which then reports the
+    # structure absent on a build that has it.
+    for anchor_mol in (brk, leaf0):
+        nxt = [a for a in mols if a > anchor_mol][:4]
+        if not nxt:
+            raise NotFound('no molecule follows the vendor-range constant at 0x%06x' % anchor_mol)
+        found = None
+        for cand in nxt:
+            o = _slot(img, cand, 'BRU')
+            if o is not None and not o.ind and o.target is not None and o.cond is not None:
+                found = (cand, o)
+                break
+        if found is None:
+            raise NotFound('no direct branch within four molecules of the range constant at '
+                           '0x%06x' % anchor_mol)
+        rejects.append((_word_addr(img, found[0], found[1]), found[1]))
+    (top_cell, top_br), (base_cell, base_br) = rejects
+    if top_br.target != base_br.target:
+        raise NotFound('the two range comparisons reject to 0x%06x and 0x%06x rather than to one '
+                       'address, so this is not the bracket' % (top_br.target, base_br.target))
+    if top_br.cond == base_br.cond:
+        raise NotFound('both range rejects carry condition %d; the top and the base are compared '
+                       'in opposite senses and cannot share one' % top_br.cond)
+    jump, how = bru_jump(img, leaf0)
+    return (top_cell, top_br.word, jump,
+            "the range top's reject branch aimed at the range base's own molecule "
+            '(0x%06x, which both rejects share as 0x%06x), %s'
+            % (leaf0, top_br.target, how))
+
+
+def _map_addr(s):
+    """An address, hex with or without `0x`, or decimal."""
+    s = s.strip()
+    try:
+        return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+    except ValueError:
+        raise ValueError("not an address: %r" % s)
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog="cms-map",
+        description="Locate the CMS structures the CPUID read/write primitives patch, in an "
+                    "image you supply.",
+        epilog="Every field is found by structure and reports how; a field that cannot be "
+               "located is an error rather than a default. A located map is not an attestation "
+               "that arming that build works.")
+    ap.add_argument("image", metavar="IMAGE", help="a CMS image file")
+    ap.add_argument("--patches", action="store_true",
+                    help="derive the words each patch would install, from the image's "
+                         "own code")
+    ap.add_argument("--residue", metavar="N", choices=("0", "4", "8", "12"), default="0",
+                    help="with --patches, which 4-byte offset the store patch reaches "
+                         "(default 0)")
+    ap.add_argument("--header", action="store_true",
+                    help="emit the located cells as C #defines instead of a table")
+    ap.add_argument("--code-start", metavar="ADDR",
+                    help="override the code segment start (goes with --data-start)")
+    ap.add_argument("--data-start", metavar="ADDR",
+                    help="override the data segment start (goes with --code-start)")
+    a = ap.parse_args(argv)
+
+    try:
+        if not os.path.exists(a.image):
+            raise ValueError("no image at %s" % a.image)
+        if a.patches and a.header:
+            raise ValueError("--patches and --header print different things; ask for one")
+        # Both or neither: a code base with no data base decodes zero bundles, and a locator
+        # over zero bundles reports every structure missing for the wrong reason.
+        if (a.code_start is None) != (a.data_start is None):
+            raise ValueError("--code-start and --data-start go together: a code base with no "
+                             "data base decodes zero bundles")
+        cs, ds = (_map_addr(a.code_start) if a.code_start else None,
+                  _map_addr(a.data_start) if a.data_start else None)
+        # An identified build decodes at ITS OWN bounds, not at the bounds of the build these
+        # defaults were taken from: the structure search walks the decoded bundles, so a decode
+        # that covers a different region finds a different map and says nothing about it.
+        if cs is None and ds is None:
+            known = BUILD_BOUNDS.get(identify_build(open(a.image, "rb").read()))
+            if known:
+                cs, ds = known
+        img = Image(a.image, code_start=cs, data_start=ds)
+        m = locate(img)
+        if a.patches:
+            # PARTIAL, and the missing patches are named. Each patch is derived in its own step:
+            # the store patch needs a store in the handler to copy and CMS 4.4.0#3 and 4.4.1 have
+            # none, while the reader's branch needs nothing borrowed and derives on all three.
+            # Aborting on the first absent structure reported nothing about the other three on
+            # those two builds, which reads as "this build has no patches".
+            built = patches(img, int(a.residue), partial=True)
+            absent = built.get("missing", {})
+            print("build %s" % (img.build or "unknown"))
+            for name in ("cmsread", "write", "read", "bracket"):
+                if name not in built:
+                    continue
+                cell, stock, word, how = built[name]
+                print("  %-8s cell 0x%06x  0x%08x -> 0x%08x  %s"
+                      % (name, cell, stock, word, how))
+            if "write" in built:
+                disp = displacements(img, m)
+                print("  store patch by residue, each address register read off the image's own "
+                      "displacement words:")
+                for r, w in sorted(built["write_residues"].items()):
+                    print("    A = %2d mod 16   0x%08x   address register %%r%d" % (r, w, disp[r]))
+            for name, why in sorted(absent.items()):
+                print("  %-8s NOT DERIVED: %s" % (name, why))
+            return 1 if absent else 0
+        if a.header:
+            print("/* GENERATED from %s by cms-map -- do not hand-edit. */" % a.image)
+            for k, (v, _how) in sorted(m.items()):
+                if isinstance(v, list):
+                    print("#define CMSMAP_%-14s %d" % (k.upper() + "_N", len(v)))
+                    print("static const unsigned int CMSMAP_%s[] = { %s };"
+                          % (k.upper(), ", ".join("0x%08xu" % x for x in v)))
+                else:
+                    print("#define CMSMAP_%-14s 0x%08xu" % (k.upper(), v))
+            return 0
+        print("build %s" % (img.build or "unknown"))
+        for k, (v, how) in sorted(m.items()):
+            shown = " ".join("0x%06x" % x for x in v) if isinstance(v, list) else "0x%06x" % v
+            print("  %-14s %-44s %s" % (k, shown, how))
+        return 0
+    except NotFound as e:
+        sys.stderr.write("cms-map: %s\n" % e)
+        return 1
+    except (ValueError, OSError) as e:
+        sys.stderr.write("cms-map: %s\n" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

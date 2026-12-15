@@ -1,0 +1,1069 @@
+#!/usr/bin/env python3
+"""bootchain -- disassemble the Transmeta boot loader's stages at the addresses they run at.
+
+  python3 tools/bootchain loader.bin --list
+  python3 tools/bootchain loader.bin --stage loader --range 0x3ff2060-0x3ff20e0
+  python3 tools/bootchain loader.bin --stage trampoline
+  python3 tools/bootchain loader.bin --stage 4 --range 0x052910-0x052958
+
+ONE LOAD BASE IS NOT ENOUGH. The loader copies four stages out of one 64 KiB flash window into
+low memory, and the four copies do not share an offset: the trampoline moves by 0x4d304, stage 2
+by 0x4d204, and stages 3 and 4 by 0x4cdb0. A disassembler takes one code base, so any single
+base prints right addresses for at most one stage and wrong ones for the other three. Source and
+destination are not congruent mod 8 either, so the copy shifts bundle alignment and a flat
+decode of the flash bytes yields confident nonsense. Each stage is written out at its own
+runtime lattice -- the first 8-aligned destination address -- and decoded there.
+
+THE WINDOW IS YOURS TO SUPPLY. IMAGE is the top 64 KiB of boot-ROM bank 0, bytes 0x70000-0x80000
+of the 512 KiB bank, carved from your own dump. It is checked before anything is decoded: the
+loader's own copy table has to be in it, at the offsets these addresses were read from, or the
+listing would be printed at addresses the code never runs at. The refusal names the word that
+disagrees.
+
+ENTRY ADDRESSES ARE READ OUT OF THE WINDOW. A stage is entered at the target of the one branch
+in the stage before it that leaves for the next stage's extent, and the trampoline at the branch
+word the loader stages for its own hand-off.
+
+Python 3.8+, standard library only. No hardware and no network: the window you supply is the
+whole input. Addresses and stage bounds are those of a Blue Coat SG210 appliance (Crusoe TM5900,
+CMS 4.5.2).
+
+GENERATED FILE. It is derived from the working copies of the disassembler and the boot front end
+by a generator, and a hand edit here is lost the next time that runs. Change the working copy.
+"""
+import json
+import os
+import re
+import struct
+import sys
+from collections import defaultdict
+
+ALU1_SEL_NON_MEMBER = frozenset((0x1C8,))
+
+
+CODE_START = 0x8E000
+DATA_START = 0x1823F0
+
+KNOWN_BUILDS = {
+    "9c71d970c916fbc3279e173ec46f56e801dedc9815ddb72520202c12cb66c39c": "4.4.03",
+    "903f63f8182dcb5d0885114a78420699034e3c74c7064549e5a404b675366a16": "4.4.1",
+    "b2cbe3330bb941a2133645677392542f0701cc283bb20f939a8b931a596e39bb": "4.3.4",
+    "b99f03b7d53c829455b9525426c867a402d8891f35a7a21443e74e8b155d8958": "4.2.6",
+    "ccbae93689d217d90855becdc3ebacb199436a1f45b228b7b1021c38f5bdee91": "4.1.7",
+    "887eadf879d090b0396a5d97d36d97dd3f54d99a2c2110fd7ebd85534582b91f": "4.5.2",   # unpack452 cell814=0
+    "f4ab04463e4b419eead23a480c0e110b13bf911f098d960f5f8ef622a1994734": "4.5.2-cell814=1",
+    "1040e9d284b666888e9f05922b8b98e516cde5c9f76509c06b8b547eea2e1dfc": "4.5.2-stub",  # unpack452's packed payload at 0x280000
+}
+BUILD_BOUNDS = {"4.4.03": (0x8E000, 0x1823F0), "4.4.1": (0x8E000, 0x182830), "4.3.4": (0x7D000, 0x1833F0),
+                "4.2.6": (0x8E000, 0x174F70), "4.1.7": (0x8E000, 0x1776F0), "4.5.2": (0x8E000, 0x189C00),
+                "4.5.2-stub": (0x280000, 0x2815D0),
+                "4.5.2-cell814=1": (0x8E000, 0x189C00)}
+
+
+def identify_build(data):
+    """The CMS build of an image's bytes, from KNOWN_BUILDS, or "unknown"."""
+    import hashlib
+    return KNOWN_BUILDS.get(hashlib.sha256(data).hexdigest(), "unknown")
+
+ALU_FILLER_OP = 0x14B
+LSU_FILLER_OP = 0x03B
+ALU_FILLER_OP_2 = 0x148
+
+LSU_FILLER_OP_2 = 0x02C
+
+
+def _nop_fix(which):
+    """Is the filler-recognition fix for this slot enabled? Default YES.
+
+        TMDIS_LEGACY_ALU_NOP=1      restore the pre-fix ALU behavior
+        TMDIS_LEGACY_LSU_NOP=1      restore the pre-fix LSU behavior
+        TMDIS_ALU_FILLER_2_FIX=0        the same thing, for commands written while it was opt-in
+        TMDIS_LSU_FILLER_2_FIX=0        likewise
+
+    Honoring the old `=0` spelling matters: a saved command carrying it was asking for the old
+    behavior, and silently giving it the new behavior is how a stale command stops meaning what it
+    says. `=1` on the old spelling is a no-op now rather than an error, which is what it should be.
+    """
+    if os.environ.get("TMDIS_LEGACY_%s_NOP" % which) == "1":
+        return False
+    if (os.environ.get("TMDIS_%s_FILLER_2_FIX" % which) == "0"
+            or os.environ.get("TMDIS_%s_NOP2_FIX" % which) == "0"):
+        return False
+    return True
+
+
+ALU_FILLER_2_FIX = _nop_fix("ALU")
+LSU_FILLER_2_FIX = _nop_fix("LSU")
+
+
+IMM32_MASK, IMM32_VALUE = 0x183, 0x183
+
+# Width field (word bits 0..1). Suffix "" for the 32-bit default; w=0 keeps an explicit
+# spelling rather than being silently dropped, because its byte count is undetermined. The
+# field truncates the destination write and preserves the bytes it does not cover: at w=1 the
+# low byte, at w=2 the low two, at w=3 all four. At w=0 all 32 bits of a 32-bit register are
+# written, which a wider write and an exactly-as-wide one both do, so `.w0` is not `.64` on
+# that evidence -- even though this program's own string pool holds `.8`, `.16`, `.32` and
+# `.64` and the other three are pinned.
+
+WIDTH_SUFFIX = {0: ".w0", 1: ".b", 2: ".h", 3: ""}
+
+
+def is_imm_form(op, slot=None):
+    """True if an **ALU** opcode uses the immediate operand form.
+
+      * 0x050 (ld) and 0x044 (st) -- register-form, rb IS the address register --
+        have that register defined in the previous 6 bundles at 78.1% / 79.2%,
+        against shuffle nulls of ~23%: a 3.4x separation.
+      * 0x053, 0x047 and 0x043 sit at 9.4% / 8.6% / 20.1% against their OWN nulls of
+        12.2% / 10.7% / 19.2% -- at or BELOW chance. Their `imm8>>2` has no
+        relationship to the surrounding code, because it is not a register.
+      * Corroborated without the def-use relation: 0x050/0x044 read width 3 (the
+        32-bit default) at 76%/81%, while 0x053/0x047 are roughly FLAT across 0-3,
+        which a real access width cannot be.
+    """
+    if slot == "LSU":
+        raise ValueError(
+            "is_imm_form() called on an LSU op (0x%03x). Read the selector from ra on "
+            "loads / rd on stores. For the address: on a REGISTER-form LSU op (low 2 bits "
+            "not 3) it is rb. On an IMMEDIATE-form one -- 0x053, 0x047, 0x043, 0x08b, "
+            "0x08f, 0x093 -- there is NO address register: the low 8 bits are an 8-bit "
+            "immediate selecting a static slot in the selector's space." % op)
+    return (op & 3) == 3
+
+
+REGNAMES = ["%%r%d" % i for i in range(64)]
+REGNAMES[47] = "%sp"            # ABI convention here, not a vendor mnemonic
+REGNAMES[62] = "%sink"          # vendor
+REGNAMES[63] = "%zero"          # vendor
+SR_BANK = {0x060: (0, "rd"), 0x068: (0, "wr"),
+           0x0E0: (1, "rd"), 0x0E8: (1, "wr"),
+           0x160: (2, "rd"), 0x168: (2, "wr"),
+           0x1E0: (3, "rd"), 0x1E8: (3, "wr")}
+
+BR_COND = ["o", "no", "b", "nb", "eq", "ne", "be", "nbe",
+           "s", "ns", "pe", "po", "lt.s", "ge.s", "le.s", "gt.s"]
+
+
+def bits(x, i, n):
+    return (x >> i) & ((1 << n) - 1)
+
+
+def sign_extend(x, n):
+    return x - (1 << n) if x & (1 << (n - 1)) else x
+FIELDS_ALU = (("op", 20, 9, 0), ("rd", 14, 6, 0), ("ra", 8, 6, 0),
+              ("rb", 2, 6, 0), ("imm8", 0, 8, 0), ("width", 0, 2, 0))
+FIELDS_BRU = (("cond", 25, 4, 0), ("b24", 24, 1, 0), ("ind", 23, 1, 0))
+FIELDS_BRU_DIRECT = (("target", 0, 23, 3),)
+FIELDS_BRU_INDIRECT = (("b7_22", 7, 16, 0), ("ra", 1, 6, 0), ("b0", 0, 1, 0))
+
+
+def _read(word, rows):
+    return [(nm, ((word >> lo) & ((1 << n) - 1)) << sc) for nm, lo, n, sc in rows]
+
+
+class Op:
+    """One decoded operation slot."""
+    __slots__ = ("addr", "slot", "word", "type", "op", "rd", "ra", "rb",
+                 "imm8", "imm32", "cond", "ind", "b24", "b7_22", "b0", "target",
+                 "width")
+
+    def __init__(self, addr, slot, word):
+        self.addr, self.slot, self.word = addr, slot, word
+        self.imm32 = self.target = None
+        self.width = None
+        # EVERY FIELD POSITION COMES FROM THE TABLE ABOVE. Decoding and encoding read the one
+        # table, so the two directions cannot drift; the explicit `bits(word, 14, 6)` calls
+        # this replaced were a second copy of those positions. The encoding direction is named
+        # here as a direction and not as a symbol, because a copy of this decoder on its own
+        # may not carry the encoder.
+
+        self.type = (word >> 29) & 7
+        if slot == "BRU":
+            for nm, v in _read(word, FIELDS_BRU):
+                setattr(self, nm, v)
+            self.op = self.rd = self.ra = self.rb = self.imm8 = None
+            if self.ind:
+                for nm, v in _read(word, FIELDS_BRU_INDIRECT):
+                    setattr(self, nm, v)
+            else:
+                self.b7_22 = self.b0 = None
+                for nm, v in _read(word, FIELDS_BRU_DIRECT):
+                    setattr(self, nm, v)
+        else:
+            for nm, v in _read(word, FIELDS_ALU):
+                setattr(self, nm, v)
+            self.cond = self.ind = self.b24 = self.b7_22 = self.b0 = None
+
+    @property
+    def is_nop(self):
+        if self.slot == "LSU":
+            if self.op == LSU_FILLER_OP:
+                return True
+            # The second LSU filler encoding, gated on the operand tuple like the ALU one. See
+            # LSU_FILLER_OP_2 above: its rd=0 reads as a GUEST selector space, so leaving it visible
+            # fabricates accesses rather than merely inflating a count.
+            return (LSU_FILLER_2_FIX and self.op == LSU_FILLER_OP_2
+                    and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+        if self.slot not in ("ALU0", "ALU1"):
+            return False
+        if self.op == ALU_FILLER_OP:
+            return True
+        # The second filler encoding. Gated on the OPERAND TUPLE, because 0x148 also has 214
+        # live-operand sites in 4.4.03 that are real operations -- see ALU_FILLER_OP_2 above.
+        return (ALU_FILLER_2_FIX and self.op == ALU_FILLER_OP_2
+                and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+
+    def __repr__(self):
+        return "<%s %08x @%06x>" % (self.slot, self.word, self.addr)
+
+
+class Bundle:
+    __slots__ = ("addr", "size", "type", "commit", "ops", "imm32", "commit2")
+
+    def __init__(self, addr, size, btype, commit):
+        self.addr, self.size, self.type, self.commit = addr, size, btype, commit
+        self.ops = []
+        self.imm32 = None
+        self.commit2 = False
+
+    def slot(self, name):
+        for o in self.ops:
+            if o.slot == name:
+                return o
+        return None
+
+
+class Image:
+    """A decoded CMS image.
+
+    Note that addresses here are also FILE OFFSETS -- the extracted image is padded so
+    that offset equals runtime address -- which is why `data_start` merely bounds the
+    decode rather than relocating anything. When `data_start` is unknown the decode runs
+    to end of file, which means data gets decoded as instructions: that inflates
+    instruction and constant counts, so a LOW count measured that way is still a valid
+    upper bound while a high one proves nothing.
+    """
+
+    cache_tag = None
+
+    def __init__(self, path, code_start=None, data_start=None):
+        self.path = path
+        self.data = open(path, "rb").read()
+        self.build = identify_build(self.data)
+        # A DEFAULTED BOUND IS THE IDENTIFIED BUILD'S OWN, and 4.4.03's only where no build is
+        # identified. The module globals used to serve both roles, so `Image(path)` on a 4.5.2
+        # file decoded 0x8e000-0x1823f0 and left 30,736 bytes -- 3,332 bundles -- outside the
+        # decode while naming the build correctly on stderr. The banner said so, which is no
+        # protection for a caller that filters stderr: a pair census read 375 where the same
+        # census over the build's own bounds reads 379. Nothing pinned on 4.4.03 moves, because
+        # BUILD_BOUNDS["4.4.03"] is (CODE_START, DATA_START) by construction.
+        own = BUILD_BOUNDS.get(self.build)
+        self.code_start = (own[0] if own else CODE_START) if code_start is None else code_start
+        self.data_start = (own[1] if own else DATA_START) if data_start is None else data_start
+        self._announce_build(code_start is None, data_start is None, own is not None)
+        self.decoded_past_code = self.data_start > len(self.data)
+        self.bundles = {}          # addr -> Bundle
+        self.order = []            # sorted addrs
+        self._decode()
+        self._index()
+
+    def _announce_build(self, code_defaulted, data_defaulted, identified):
+        """Say which build this is, on stderr, every load -- a wrong-build decode returns
+        plausible output, so silence is the failure mode.
+
+        The two bounds are reported separately. A caller that overrides one and not the other used
+        to print "4.4.03 DEFAULT bounds" over a value it had passed in, which put a false statement
+        about the decode into every evidence file that captured the banner. A defaulted bound now
+        names whose bounds it is: the identified build's, or 4.4.03's where no build is
+        identified."""
+        import sys
+        whose = "this build's" if identified else "the 4.4.03"
+        if code_defaulted and data_defaulted:
+            which = ", %s own bounds" % whose if identified else ", 4.4.03 DEFAULT bounds"
+        elif code_defaulted:
+            which = ", code_start is %s default" % whose
+        elif data_defaulted:
+            which = ", data_start is %s default" % whose
+        else:
+            which = ""
+        msg = "bootchain: CMS %s image %s (code_start %#x, data_start %#x%s)" % (
+            self.build, os.path.basename(self.path), self.code_start, self.data_start, which)
+        want = BUILD_BOUNDS.get(self.build)
+        if self.build == "unknown":
+            msg += " -- build UNKNOWN (not in KNOWN_BUILDS): name the build in any claim"
+        elif want and (self.code_start, self.data_start) != want:
+            msg += (" -- WARNING: %s's own bounds are code_start %#x, data_start %#x; this decode "
+                    "covers a different region" % (self.build, want[0], want[1]))
+        print(msg, file=sys.stderr)
+
+    # ---------- decode ----------
+    def w(self, a):
+        return struct.unpack_from("<I", self.data, a)[0]
+
+    def _decode(self):
+        self.padding = []
+        a = self.code_start
+        end = min(self.data_start, len(self.data))
+        while a + 8 <= end:
+            w0, w1 = self.w(a), self.w(a + 4)
+            if w0 == 0 and w1 == 0:
+                self.padding.append(a)
+                a += 8
+                continue
+            btype = bits(w1, 29, 2)
+            commit = bits(w1, 31, 1)
+            if btype == 0:
+                if a + 16 > end:
+                    break
+                w2, w3 = self.w(a + 8), self.w(a + 12)
+                b = Bundle(a, 16, 0, commit)
+                b.ops.append(Op(a, "LSU", w3))
+                b.ops.append(Op(a, "ALU1", w2))
+                b.ops.append(Op(a, "ALU0", w1))
+                if commit:
+                    b.ops.append(Op(a, "BRU", w0))
+                else:
+                    b.imm32 = w0
+                b.commit2 = bool(bits(w3, 31, 1))
+                size = 16
+            elif btype == 1:
+                b = Bundle(a, 8, 1, commit)
+                b.ops.append(Op(a, "LSU", w1))
+                b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            elif btype == 2:
+                b = Bundle(a, 8, 2, commit)
+                alu0 = Op(a, "ALU0", w1)
+                b.ops.append(alu0)
+                if (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    b.imm32 = w0
+                    alu0.imm32 = w0
+                else:
+                    b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            else:
+                b = Bundle(a, 8, 3, commit)
+                b.ops.append(Op(a, "ALU0", w1))
+                b.ops.append(Op(a, "BRU", w0))
+                size = 8
+            # For the 128-bit form the ALU0 slot's imm32 is the low word.
+            if btype == 0 and b.imm32 is not None:
+                alu0 = b.slot("ALU0")
+                if alu0 and (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    alu0.imm32 = b.imm32
+            self.bundles[a] = b
+            self.order.append(a)
+            a += size
+
+    # ---------- indexes ----------
+    def _index(self):
+        self.xrefs = defaultdict(list)      # target addr -> [source addr]
+        self.const_refs = defaultdict(list)  # imm32 value -> [addr]
+        self.branches = []                  # (addr, Op)
+        self.calls = defaultdict(list)      # target -> [source]  (branch-with-link)
+        for a in self.order:
+            b = self.bundles[a]
+            if b.imm32 is not None:
+                self.const_refs[b.imm32].append(a)
+            for o in b.ops:
+                if o.slot == "BRU":
+                    self.branches.append((a, o))
+                    if o.target is not None:
+                        self.xrefs[o.target].append(a)
+                        if o.type == 4 and (o.cond & 1):
+                            self.calls[o.target].append(a)
+
+    # ---------- basic blocks ----------
+    def basic_blocks(self):
+        """Leaders: branch targets, and bundles following a branch."""
+        leaders = set([self.code_start])
+        for t in self.xrefs:
+            if t in self.bundles:
+                leaders.add(t)
+        for i, a in enumerate(self.order):
+            b = self.bundles[a]
+            if any(o.slot == "BRU" for o in b.ops) and i + 1 < len(self.order):
+                leaders.add(self.order[i + 1])
+        blocks = []
+        cur = None
+        for a in self.order:
+            if a in leaders:
+                if cur:
+                    blocks.append(cur)
+                cur = [a, a]
+            elif cur:
+                cur[1] = a
+        if cur:
+            blocks.append(cur)
+        return blocks
+
+    # ---------- formatting ----------
+    def fmt_op(self, o, syms=None):
+        if o.slot == "BRU":
+            if o.type == 4:
+                # Bit 0 is the link bit and no bit above it gates this type, so the name states
+                # that bit and `.cN` states a field the name does not determine.
+                nm = "call" if (o.cond & 1) else "br"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+            elif o.type == 5:
+                nm = "br." + BR_COND[o.cond]
+            elif o.type in (1, 3) and not o.ind:
+                return "ret." + BR_COND[o.cond] + (".b24" if o.b24 else "")
+            elif o.type == 0:
+                nm = "call.lr" if (o.cond & 1) else "ret"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+                return nm + (".b24" if o.b24 else "")
+            elif o.type in (6, 7):
+                nm = "br.%d.%s" % (o.type, BR_COND[o.cond])
+            else:
+                nm = "br.%d" % o.type
+            if o.b24:
+                nm += ".b24"
+            if o.ind:
+                if o.b7_22 == 0:
+                    reg = "%%lr%d" % (o.ra - 58) if 58 <= o.ra <= 63 else REGNAMES[o.ra]
+                    s = "%-10s %s" % ("ret" if nm == "br" else nm, reg)
+                else:
+                    _fb = form_b_target(o, self._modules()) if self._modules() else None
+                    if _fb is not None and _fb[1] is not None:
+                        _t = "0x%06x" % _fb[1]
+                        if syms and _fb[1] in syms:
+                            _t = "%s (0x%06x)" % (syms[_fb[1]], _fb[1])
+                        s = "%-10s %s   ; module %d, relative" % (nm + ".m", _t, _fb[0])
+                    else:
+                        s = "%-10s module=%d,slot=%d" % (
+                            nm + ".m", bits(o.word, 0, 23) >> 10, bits(o.word, 0, 23) & 0x3ff)
+                if o.b0:
+                    s += ",b0"
+                return s
+            tgt = "0x%06x" % o.target
+            if syms and o.target in syms:
+                tgt = "%s (0x%06x)" % (syms[o.target], o.target)
+            return "%-10s %s" % (nm, tgt)
+        if o.is_nop:
+            return "nop" + (".lsu" if o.slot == "LSU" else "")
+        name = opname(o.op, o.slot)
+        if (o.op & ~0x3) == 0x008 and o.slot in ("ALU0", "ALU1"):
+            return "%-10s %s,%s,%s,+%d" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                           REGNAMES[o.rb], 4 * (o.op & 3) + o.width)
+        _alt = OPNAMES_ALT.get((o.op, o.slot))
+        if _alt is not None and o.imm32 is None and getattr(o, _alt[0], None) == _alt[1]:
+            return "%-10s %s,%s,%s" % (_alt[2] + WIDTH_SUFFIX[o.width], REGNAMES[o.rd],
+                                       REGNAMES[o.ra], REGNAMES[o.rb])
+        if o.op in SR_BANK and o.imm32 is None and not (o.op in (0x1E0, 0x1E8) and o.type != 2):
+            bank, d = SR_BANK[o.op]
+            sfx = "" if bank == 0 else str(bank)
+            if d == "rd":
+                return "%-10s %s,sr%d" % ("rdsr" + sfx, REGNAMES[o.rd], o.ra)
+            if o.rd:
+                return "%-10s sr%d,%s,rd=%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb],
+                                                REGNAMES[o.rd])
+            return "%-10s sr%d,%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb])
+        if o.imm32 is not None:
+            return "%-10s %s,%s,0x%08x" % (name, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], o.imm32)
+        w = WIDTH_SUFFIX[o.width]
+        if o.slot == "LSU":
+            q = ""                      # the selector note is in the legend, not on the operand
+            if (o.op & 3) == 3:
+                imm = (o.rb << 2) | o.width
+                if o.op & 4:
+                    return "%-10s [sel%d:%d],%s%s" % (name, o.rd, imm,
+                                                      REGNAMES[o.ra], q)
+                return "%-10s %s,[sel%d:%d]%s" % (name, REGNAMES[o.rd], o.ra, imm, q)
+            if o.op & 4:
+                return "%-10s [%s],%s  ; sel=%d%s" % (name + w, REGNAMES[o.rb],
+                                                      REGNAMES[o.ra], o.rd, q)
+            return "%-10s %s,[%s]  ; sel=%d%s" % (name + w, REGNAMES[o.rd],
+                                                  REGNAMES[o.rb], o.ra, q)
+        if is_imm_form(o.op):
+            if (o.op & IMM32_MASK) == IMM32_VALUE:
+                if (o.slot == 'ALU1' and 0x180 <= o.op < 0x200 and o.type == 0
+                        and o.op not in ALU1_SEL_NON_MEMBER):
+                    return "%-10s %s,%s,%d" % (
+                        select_mnemonic(o.op, o.slot), REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+                return "%-10s %s,%s,<imm32 unavailable in %s>" % (
+                    name, REGNAMES[o.rd], REGNAMES[o.ra], o.slot)
+            if o.op in IMM8_ZERO_EXTEND:
+                return "%-10s %s,%s,0x%02x" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                               o.imm8)
+            return "%-10s %s,%s,%d%s" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                         sign_extend(o.imm8, 8),
+                                         "")                        # the extension note is in the legend
+        if (o.slot == 'ALU1' and o.op is not None and 0x180 <= o.op < 0x200
+                and (o.op & 3) == 0
+                and o.op not in ALU1_SEL_NON_MEMBER):
+            if o.type == 0:
+                return "%-10s %s,%s,%s" % (select_mnemonic(o.op, o.slot) + w, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], REGNAMES[o.rb])
+            name = format(o.op, "09b")
+        if (o.op & 3) in (1, 2):
+            return "%-10s %s,%s,{lo8=0x%02x}" % (name, REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+        return "%-10s %s,%s,%s" % (name + w, REGNAMES[o.rd], REGNAMES[o.ra],
+                                   REGNAMES[o.rb])
+
+    def listing(self, lo, hi, syms=None, words=None):
+        """Render the operations in [lo, hi), one per line.
+
+        `words` defaults to `LISTING_WORDS` and drops the raw 32-bit word column when false, which
+        is the form the published chapters paste. The address column stays either way: it is the
+        key every line is looked up by.
+        """
+        wd = LISTING_WORDS if words is None else words
+        out = []
+        for a in self.order:
+            if a < lo:
+                continue
+            if a >= hi:
+                break
+            b = self.bundles[a]
+            if syms and a in syms:
+                out.append("\n%s:" % syms[a])
+            elif a in self.xrefs:
+                xr = self.xrefs[a]
+                out.append("\n  loc_%06x:   ; xrefs: %s%s" % (
+                    a, " ".join("%06x" % s for s in xr[:6]),
+                    (" (+%d more; %d total)" % (len(xr) - 6, len(xr))) if len(xr) > 6 else ""))
+            for o in b.ops:
+                if o.is_nop:
+                    continue
+                txt = self.fmt_op(o, syms)
+                out.append("%06x  %-5s %08x  %s" % (a, o.slot, o.word, txt) if wd
+                           else "%06x  %-5s %s" % (a, o.slot, txt))
+            if b.imm32 is not None and not any(o.imm32 for o in b.ops):
+                out.append("%06x  imm            0x%08x" % (a, b.imm32) if wd
+                           else "%06x  imm  0x%08x" % (a, b.imm32))
+        return "\n".join(out)
+
+    def _modules(self):
+        """The module table for THIS build, or None where none is known.
+
+        Cached: `fmt_op` is called once per rendered site and the table is a file read.
+        `MODULE_TABLE` is 4.4.03's address and `module_table` refuses to default for any
+        other build, so a 4.5.2 listing falls back to the corrected raw fields rather
+        than resolving against another build's module positions.
+        """
+        if not hasattr(self, "_mod_cache"):
+            try:
+                self._mod_cache = module_table(self) or None
+            except Exception:                      # noqa: BLE001 -- no table is a valid answer
+                self._mod_cache = None
+        return self._mod_cache
+
+    # ---------- data helpers ----------
+    def cstr(self, a, maxlen=200):
+        if not (0 <= a < len(self.data)):
+            return None
+        e = self.data.find(b"\0", a)
+        if e < 0 or e - a > maxlen:
+            return None
+        s = self.data[a:e]
+        try:
+            s = s.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        # debug strings routinely end in \n, and some embed \t
+        return s if s and all(32 <= ord(c) < 127 or c in "\n\t\r" for c in s) else None
+
+    def find_u32(self, value):
+        pat = struct.pack("<I", value)
+        return [m.start() for m in re.finditer(re.escape(pat), self.data)]
+
+
+# Mnemonics, embedded. The opcode space is slot-dependent -- 0x050 is `ld` in the LSU
+# and an address computation in ALU1 -- so a name is only valid for the slot it was
+# established in. OPNAMES is the slot-independent fallback, and it carries an opcode
+# only where every slot that uses it agrees: a name leaked into a slot it was never
+# established for asserts semantics nothing here supports.
+OPNAMES_SLOT = {
+    (0x008, 'ALU0'): 'addk', (0x008, 'ALU1'): 'addk', (0x008, 'LSU'): 'probe_x86',
+    (0x009, 'ALU0'): 'addk', (0x009, 'ALU1'): 'addk', (0x00a, 'ALU0'): 'addk',
+    (0x00a, 'ALU1'): 'addk', (0x00b, 'ALU0'): 'addk', (0x00b, 'ALU1'): 'addk',
+    (0x010, 'LSU'): 'xlate_x86', (0x018, 'LSU'): 'probe_x86_2', (0x021, 'ALU0'): 'cmpacc_f1',
+    (0x021, 'ALU1'): 'cmpacc_f1', (0x023, 'ALU0'): 'cmpacci', (0x023, 'ALU1'): 'cmpacci',
+    (0x03b, 'LSU'): 'nop.lsu', (0x040, 'LSU'): 'ld_2', (0x043, 'LSU'): 'ldi_2',
+    (0x044, 'LSU'): 'st', (0x047, 'LSU'): 'sti', (0x048, 'ALU1'): 'scaled_index2',
+    (0x050, 'ALU1'): 'scaled_index', (0x050, 'LSU'): 'ld', (0x053, 'ALU1'): 'scaled_indexi',
+    (0x053, 'LSU'): 'ldi', (0x054, 'LSU'): 'st_2', (0x058, 'ALU1'): 'scaled_index8',
+    (0x058, 'LSU'): 'ld_hi', (0x060, 'ALU0'): 'rdsr', (0x060, 'ALU1'): 'rdsr',
+    (0x068, 'ALU1'): 'wrsr', (0x06b, 'ALU1'): 'wrsri', (0x080, 'LSU'): 'ldf64',
+    (0x088, 'ALU1'): 'sar', (0x089, 'ALU1'): 'sar_f1', (0x08a, 'ALU1'): 'sar_f2',
+    (0x08b, 'ALU1'): 'sari', (0x08b, 'LSU'): 'ldi_3', (0x08c, 'ALU1'): 'sar.c',
+    (0x08f, 'LSU'): 'sti_2', (0x090, 'ALU1'): 'shl', (0x090, 'LSU'): 'ldf',
+    (0x091, 'ALU1'): 'shl_f1', (0x092, 'ALU1'): 'shl_f2', (0x093, 'ALU1'): 'shli',
+    (0x094, 'ALU1'): 'shl.c', (0x094, 'LSU'): 'stf', (0x095, 'ALU1'): 'shl_f1.c',
+    (0x096, 'ALU1'): 'shl_f2.c', (0x097, 'ALU1'): 'shli.c', (0x098, 'ALU1'): 'shr',
+    (0x098, 'LSU'): 'ldf_2', (0x099, 'ALU1'): 'shr_f1', (0x09a, 'ALU1'): 'shr_f2',
+    (0x09b, 'ALU1'): 'shri', (0x09c, 'ALU1'): 'shr.c', (0x09c, 'LSU'): 'stf_2',
+    (0x09f, 'ALU1'): 'shri.c', (0x0a0, 'ALU1'): 'rol', (0x0a1, 'ALU1'): 'rol_f1',
+    (0x0a3, 'ALU1'): 'roli', (0x0a4, 'ALU1'): 'rol.c', (0x0a9, 'ALU1'): 'ror_f1',
+    (0x0aa, 'ALU1'): 'ror_f2', (0x0ab, 'ALU1'): 'rori', (0x0ac, 'ALU1'): 'ror.c',
+    (0x0b0, 'ALU1'): 'rcl', (0x0b4, 'ALU1'): 'rcl.c', (0x0b8, 'ALU1'): 'rcr',
+    (0x0bc, 'ALU1'): 'rcr.c', (0x0c6, 'ALU0'): 'inc16.c', (0x0c6, 'ALU1'): 'inc16.c',
+    (0x0c7, 'ALU0'): 'inc32.c', (0x0c7, 'ALU1'): 'inc32.c', (0x0c8, 'ALU0'): 'zxtb',
+    (0x0d1, 'ALU0'): 'shl1s_f1', (0x0d2, 'ALU0'): 'shl1s_f2', (0x0d3, 'ALU0'): 'shl1s',
+    (0x0d5, 'ALU0'): 'shl1s_f1.c', (0x0d6, 'ALU0'): 'shl1s_f2.c', (0x0d7, 'ALU0'): 'shl1s.c',
+    (0x0e0, 'ALU1'): 'rdsr1', (0x0f6, 'ALU0'): 'dec16.c', (0x0f7, 'ALU0'): 'dec32.c',
+    (0x100, 'ALU0'): 'add', (0x100, 'ALU1'): 'add', (0x101, 'ALU0'): 'add',
+    (0x101, 'ALU1'): 'add', (0x102, 'ALU0'): 'add', (0x102, 'ALU1'): 'add',
+    (0x103, 'ALU0'): 'addi', (0x103, 'ALU1'): 'addi', (0x104, 'ALU0'): 'add.c',
+    (0x104, 'ALU1'): 'add.c', (0x105, 'ALU0'): 'add.c', (0x106, 'ALU1'): 'add.c',
+    (0x107, 'ALU0'): 'addi.c', (0x107, 'ALU1'): 'addi.c', (0x10c, 'ALU0'): 'adc.c',
+    (0x10c, 'ALU1'): 'adc.c', (0x110, 'ALU1'): 'andn', (0x118, 'ALU0'): 'xor',
+    (0x118, 'ALU1'): 'xor', (0x119, 'ALU0'): 'xor_f1', (0x119, 'ALU1'): 'xor_f1',
+    (0x11a, 'ALU1'): 'xor_f2', (0x11b, 'ALU0'): 'xori', (0x11b, 'ALU1'): 'xori',
+    (0x11c, 'ALU0'): 'xor.c', (0x11c, 'ALU1'): 'xor.c', (0x120, 'ALU0'): 'and',
+    (0x120, 'ALU1'): 'and', (0x121, 'ALU0'): 'and_f1', (0x121, 'ALU1'): 'and_f1',
+    (0x122, 'ALU0'): 'and_f2', (0x122, 'ALU1'): 'and_f2', (0x123, 'ALU0'): 'andi',
+    (0x123, 'ALU1'): 'andi', (0x124, 'ALU0'): 'and.c', (0x124, 'ALU1'): 'and.c',
+    (0x125, 'ALU0'): 'and_f1.c', (0x125, 'ALU1'): 'and_f1.c', (0x127, 'ALU0'): 'andi.c',
+    (0x127, 'ALU1'): 'andi.c', (0x128, 'ALU0'): 'sbb', (0x128, 'ALU1'): 'sbb',
+    (0x12c, 'ALU0'): 'sbb.c', (0x12c, 'ALU1'): 'sbb.c', (0x130, 'ALU0'): 'sub_2',
+    (0x130, 'ALU1'): 'sub_2', (0x133, 'ALU0'): 'subi_2', (0x133, 'ALU1'): 'subi_2',
+    (0x134, 'ALU0'): 'sub_2.c', (0x134, 'ALU1'): 'sub_2.c', (0x135, 'ALU0'): 'sub_f1.c',
+    (0x135, 'ALU1'): 'sub_f1.c', (0x136, 'ALU0'): 'sub_f2.c', (0x136, 'ALU1'): 'sub_f2.c',
+    (0x137, 'ALU0'): 'subi_2.c', (0x137, 'ALU1'): 'subi_2.c', (0x138, 'ALU0'): 'or',
+    (0x138, 'ALU1'): 'or', (0x139, 'ALU0'): 'or_f1', (0x139, 'ALU1'): 'or_f1',
+    (0x13a, 'ALU0'): 'or_f2', (0x13a, 'ALU1'): 'or_f2', (0x13b, 'ALU0'): 'ori',
+    (0x13b, 'ALU1'): 'ori', (0x13c, 'ALU0'): 'or.c', (0x13c, 'ALU1'): 'or.c',
+    (0x13f, 'ALU0'): 'ori.c', (0x13f, 'ALU1'): 'ori.c', (0x148, 'ALU0'): 'nop.2',
+    (0x148, 'ALU1'): 'nop.2', (0x14b, 'ALU0'): 'nop', (0x14b, 'ALU1'): 'nop',
+    (0x160, 'ALU0'): 'rdsr2', (0x160, 'ALU1'): 'rdsr2', (0x163, 'ALU0'): 'andi_2.c',
+    (0x163, 'ALU1'): 'andi_2.c', (0x170, 'ALU0'): 'sub', (0x170, 'ALU1'): 'sub',
+    (0x171, 'ALU0'): 'sub_f1', (0x171, 'ALU1'): 'sub_f1', (0x172, 'ALU0'): 'sub_f2',
+    (0x172, 'ALU1'): 'sub_f2', (0x173, 'ALU0'): 'subi', (0x173, 'ALU1'): 'subi',
+    (0x174, 'ALU1'): 'sub_b26.c', (0x183, 'ALU0'): 'addil', (0x19b, 'ALU0'): 'xoril',
+    (0x1a0, 'ALU1'): 'sel_2.c2', (0x1a3, 'ALU0'): 'andil', (0x1a3, 'ALU1'): 'sel_2.c2',
+    (0x1a7, 'ALU0'): 'andil.c', (0x1a8, 'ALU1'): 'sel.c2', (0x1ab, 'ALU1'): 'sel.c2',
+    (0x1b0, 'ALU1'): 'sel_2.c3', (0x1b3, 'ALU0'): 'subil_2', (0x1b3, 'ALU1'): 'sel_2.c3',
+    (0x1b7, 'ALU0'): 'subil_2.c', (0x1bb, 'ALU0'): 'oril', (0x1e0, 'ALU1'): 'rdsr3',
+    (0x1e3, 'ALU0'): 'andil_2.c', (0x1f3, 'ALU0'): 'subil',
+}
+
+OPNAMES = {
+    0x009: 'addk', 0x00a: 'addk', 0x00b: 'addk', 0x023: 'cmpacci', 0x047: 'sti',
+    0x048: 'scaled_index2', 0x068: 'wrsr', 0x08f: 'sti_2', 0x092: 'shl_f2', 0x095: 'shl_f1.c',
+    0x096: 'shl_f2.c', 0x097: 'shli.c', 0x099: 'shr_f1', 0x09b: 'shri', 0x0a1: 'rol_f1',
+    0x0a3: 'roli', 0x0a4: 'rol.c', 0x0a9: 'ror_f1', 0x0aa: 'ror_f2', 0x0ab: 'rori',
+    0x0ac: 'ror.c', 0x0c6: 'inc16.c', 0x0c7: 'inc32.c', 0x0d1: 'shl1s_f1', 0x0d2: 'shl1s_f2',
+    0x0d3: 'shl1s', 0x0d5: 'shl1s_f1.c', 0x0d6: 'shl1s_f2.c', 0x0d7: 'shl1s.c', 0x0f6: 'dec16.c',
+    0x0f7: 'dec32.c', 0x100: 'add', 0x101: 'add', 0x102: 'add', 0x103: 'addi', 0x104: 'add.c',
+    0x105: 'add.c', 0x106: 'add.c', 0x107: 'addi.c', 0x10c: 'adc.c', 0x118: 'xor',
+    0x119: 'xor_f1', 0x11a: 'xor_f2', 0x11b: 'xori', 0x11c: 'xor.c', 0x120: 'and',
+    0x121: 'and_f1', 0x122: 'and_f2', 0x123: 'andi', 0x124: 'and.c', 0x125: 'and_f1.c',
+    0x127: 'andi.c', 0x128: 'sbb', 0x12c: 'sbb.c', 0x130: 'sub_2', 0x133: 'subi_2',
+    0x134: 'sub_2.c', 0x135: 'sub_f1.c', 0x136: 'sub_f2.c', 0x137: 'subi_2.c', 0x138: 'or',
+    0x139: 'or_f1', 0x13a: 'or_f2', 0x13b: 'ori', 0x13c: 'or.c', 0x13f: 'ori.c', 0x148: 'nop.2',
+    0x14b: 'nop', 0x160: 'rdsr2', 0x163: 'andi_2.c', 0x170: 'sub', 0x171: 'sub_f1',
+    0x172: 'sub_f2', 0x173: 'subi', 0x174: 'sub_b26.c', 0x183: 'addil', 0x1a0: 'sel_2.c2',
+    0x1a7: 'andil.c', 0x1a8: 'sel.c2', 0x1ab: 'sel.c2', 0x1b0: 'sel_2.c3', 0x1b7: 'subil_2.c',
+    0x1e0: 'rdsr3',
+}
+
+# A second name for a pair whose sites are two operations, selected by a field
+# rather than by the opcode: {(opcode, slot): (field, value, name)}.
+OPNAMES_ALT = {
+    (0x068, 'ALU1'): ('type', 0, 'divstep'),
+}
+
+LISTING_WORDS = True
+
+
+def opname(op, slot=None):
+    """Mnemonic for an opcode in a slot, or its 9-bit binary spelling."""
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op) or format(op, "09b")
+
+
+def named(op, slot=None):
+    """The established mnemonic, or None when this project has not named the opcode.
+
+        nm = named(o.op, o.slot)
+        if nm is None:
+            ...            # unnamed: this predicate cannot answer. Decide, do not fall through.
+        elif nm.startswith("add"):
+            ...
+    """
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op)
+
+
+IMM8_ZERO_EXTEND = frozenset([0x0CB])
+
+
+def select_mnemonic(op, slot):
+    """The mnemonic the select family's two render branches print for `op` in `slot`.
+
+    ONE COPY OF THE CHOICE, read by both branches of `fmt_op` and by the clause over
+    them. The fallback is the raw 3-bit class, `sel.cK`; where the database holds a
+    name for the pair, that name prints instead. `0x1a0` is the one pair that has one
+    today, and before this function existed its 715 register-form sites printed
+    `sel.c2` -- identical to `0x1a8`, the opcode one bit away whose separateness is
+    the entire content of the name.
+
+    THE SPECIAL-REGISTER PAIRS ARE EXCLUDED FROM THE NAME, not from the family.
+    `0x1e0` and `0x1e8` reach these branches only at the `Op.type` values where the
+    type field says they are NOT the special-register move their record names, so
+    `rdsr3` describes a different operation from the site in hand and only the class
+    spelling may print. Taking the record's name here would have relabeled 28 sites
+    `rdsr3` with no evidence reaching any of them.
+    """
+    cls = "sel.c%d" % ((op >> 4) & 7)
+    if op in SR_BANK:
+        return cls
+    return named(op, slot) or cls
+
+
+MODULE_TABLE = 0x18A800
+
+
+def module_table(img, addr=None):
+    """[(start, end)] for the separately-based code modules, read from the table at `addr`.
+
+    `addr` defaults to MODULE_TABLE only for a 4.4.03 image; any other build must pass its own
+    table address, because 4.4.03's module positions read on another build are another build's
+    code (a 4.4.03 module address was once cited as a 4.5.2 writer site).
+
+    Still PASS it rather than expecting a default: 4.4.03's positions read on another build are
+    another build's code, and only the address is established.
+
+    Rows are u32 pairs at stride 8. Reading stops at the first row that does not continue the
+    chain -- each module's `start` equals the previous row's `end` -- so a wrong `addr` yields
+    fewer than two rows and RAISES rather than returning a plausible table. On 4.4.03 the
+    chain is five rows, 0x17deb0-0x1811a0, the one 13,040-byte window of the code segment that
+    holds no direct branch target.
+
+    An `addr` INSIDE the table would read a valid-looking suffix of it, so it also raises when
+    the row before `addr` chains into the first row read -- `addr` must be the table's head.
+    """
+    if addr is None:
+        if getattr(img, "build", "4.4.03") != "4.4.03":   # an Image subclass/stub without .build keeps the old default
+            raise ValueError("module_table: MODULE_TABLE (0x%x) is 4.4.03's; this image is CMS %s -- pass its "
+                             "table address"
+                             % (MODULE_TABLE, img.build))
+        addr = MODULE_TABLE
+    head = addr
+    rows = []
+    while addr + 8 <= len(img.data):
+        s = int.from_bytes(img.data[addr:addr + 4], "little")
+        e = int.from_bytes(img.data[addr + 4:addr + 8], "little")
+        if not (CODE_START <= s < e <= DATA_START) or (rows and s != rows[-1][1]):
+            break
+        rows.append((s, e))
+        addr += 8
+    if len(rows) < 2:
+        raise ValueError("no chained module table at 0x%x (%d rows) -- wrong build or address. "
+                         "A build need not HAVE one: 4.5.2 is packed and its modules are its "
+                         "unpacker's records: a list of (start, end) pairs rather than a "
+                         "table in the image. Pass that list as `table=`"
+                         % (head, len(rows)))
+    if head >= 8:
+        ps = int.from_bytes(img.data[head - 8:head - 4], "little")
+        pe = int.from_bytes(img.data[head - 4:head], "little")
+        if CODE_START <= ps < pe == rows[0][0]:
+            raise ValueError("0x%x is inside a module table, not its head (row before it chains)"
+                             % head)
+    return rows
+
+
+def form_b_target(o, table):
+    """(module, target) for a module-relative branch, or None if `o` is not one."""
+    if o.slot != "BRU" or not o.ind or not o.b7_22:
+        return None
+    off = bits(o.word, 0, 23)
+    k = off >> 10
+    if k >= len(table):
+        raise ValueError("form-B branch at 0x%x names module %d of %d" % (o.addr, k, len(table)))
+    return k, table[k][0] + (off & 0x3FF) * 8
+
+
+def live_bru(o):
+    """True if `o` is a real BRU (branch) op. USE THIS INSTEAD OF HAND-WRITING THE FILTER.
+
+    THE TRAP: BRU ops carry `op is None` -- there is no opcode field in a branch slot. So the
+    idiomatic-looking guard
+
+        if o.is_nop or o.op is None: continue        # WRONG for BRU
+
+    silently discards EVERY BRANCH IN THE IMAGE, and the result reads as "this region has no
+    branches" rather than as an error. It has cost two published claims: once on a `ret` detector that
+    reported "returns reached: NONE" for a `ret` visible in its own printed listing, and again on
+    an xref scan that reported "0 xrefs" for a target with a live `call` to it -- the second time
+    two days after the first was fixed.
+    """
+    return o.slot == "BRU" and not o.is_nop
+
+
+import argparse
+import shutil
+import tempfile
+
+
+PROG = "bootchain"
+
+# The loader runs in place out of the top 64 KiB of boot-ROM bank 0, at this native base. Every
+# offset below is an offset into that window; the loader's own immediates spell them with the
+# 0xffff0000 alias the window is also reached through.
+WINDOW_LEN = 0x10000
+LOADER_BASE = 0x3ff0000
+WINDOW_ALIAS = 0xffff0000
+
+# The copy table, as the loader's own immediates state it: (name, source start, source end,
+# copy destination). Source bounds are window offsets; the destination is a RAM address.
+STAGES = [
+    ("trampoline", 0x2cfc, 0x2d9c, 0x50000),
+    ("2", 0x2ea0, 0x46cc, 0x500a4),
+    ("3", 0x4b24, 0x5410, 0x518d4),
+    ("4", 0x5414, 0xa510, 0x521c4),
+]
+
+# Where each stage's three copy immediates sit in the window: (source start, source end,
+# destination), in the code that does that copy. These offsets are what ties the table above to
+# the bytes in hand -- the words themselves are not repeated here, they are read from STAGES.
+# The order is the TABLE's, not the code's: stage 4's end bound is loaded before its start.
+COPY_SITES = {
+    "trampoline": (0x2278, 0x2280, 0x2290),
+    "2": (0x2d3c, 0x2d4c, 0x2d54),
+    "3": (0x39a4, 0x39ac, 0x39b4),
+    "4": (0x5288, 0x5280, 0x5290),
+}
+
+# The branch word the loader stages for its own hand-off, and the four words of the resume
+# magic. The first is where the trampoline's entry is read from; the others are the path the
+# loader takes that decision in, which is the one part of the window the chapters print.
+HANDOFF_OFF = 0x2cec
+FIXED_ANCHORS = [
+    (HANDOFF_OFF, 0x8000a000, "the staged branch into the trampoline"),
+    (0x2078, 0xce4907ed, "the resume magic's first word"),
+    (0x2090, 0x4f3eca44, "the resume magic's second word"),
+    (0x20a8, 0x6d446f31, "the resume magic's third word"),
+    (0x20d0, 0x12eb5b6d, "the resume magic's fourth word"),
+]
+
+LOADER = "loader"
+
+
+def u32(data, off):
+    return struct.unpack_from("<I", data, off)[0]
+
+
+def stage_label(name):
+    """`trampoline` and `loader` stand alone; the numbered stages read as `stage 4`."""
+    return name if name in (LOADER, "trampoline") else "stage " + name
+
+
+def stage_names():
+    return [LOADER] + [name for name, _, _, _ in STAGES]
+
+
+def stage_index(name):
+    for i, (nm, _, _, _) in enumerate(STAGES):
+        if nm == name:
+            return i
+    raise ValueError("no stage named %r: the stages are %s"
+                     % (name, ", ".join(stage_names())))
+
+
+def lattice(dst):
+    """The first 8-aligned runtime address at or after a copy destination.
+
+    A bundle lattice is 8-byte aligned at the address the code RUNS at, so a destination that
+    is not itself aligned shifts the decode by the same few bytes.
+    """
+    return dst + (-dst) % 8
+
+
+def extent(i):
+    """[first decoded address, end of the copy) for STAGES[i], as runtime addresses."""
+    _, lo, hi, dst = STAGES[i]
+    return lattice(dst), dst + (hi - lo)
+
+
+def anchors():
+    """[(window offset, the word that must be there, what it is)], in offset order."""
+    out = list(FIXED_ANCHORS)
+    for name, lo, hi, dst in STAGES:
+        a, b, c = COPY_SITES[name]
+        what = stage_label(name)
+        out += [(a, WINDOW_ALIAS | lo, "%s's source start" % what),
+                (b, WINDOW_ALIAS | hi, "%s's source end" % what),
+                (c, dst, "%s's copy destination" % what)]
+    return sorted(out)
+
+
+def check_window(data, path):
+    """The number of anchor words that matched, or ValueError naming the first that did not.
+
+    A wrong file decoded at these addresses would print a listing that looks exactly like a
+    right one, so the refusal comes before any decode.
+    """
+    if len(data) != WINDOW_LEN:
+        raise ValueError("%s is %d bytes; the loader window is %d -- carve it from your own "
+                         "bank-0 dump as bytes 0x70000-0x80000 of the 512 KiB bank"
+                         % (path, len(data), WINDOW_LEN))
+    checks = anchors()
+    bad = [(off, want, what, u32(data, off)) for off, want, what in checks
+           if u32(data, off) != want]
+    if bad:
+        off, want, what, got = bad[0]
+        raise ValueError("%s holds 0x%08x at +0x%04x, where %s is 0x%08x; %d of %d anchor words "
+                         "match. The addresses this prints are the ones this window's own copy "
+                         "table states, so another window would be printed at addresses it never "
+                         "runs at"
+                         % (path, got, off, what, want, len(checks) - len(bad), len(checks)))
+    return len(checks)
+
+
+def _image(blob, base, data_start, name, tmp):
+    """One decoded image, written out at `base` so the decode lattice is the runtime one."""
+    path = os.path.join(tmp, name)
+    with open(path, "wb") as f:
+        f.seek(base)
+        f.write(blob)
+    return Image(path, code_start=base, data_start=data_start)
+
+
+def window_image(data, tmp):
+    """The loader itself, decoded in place at its native base."""
+    return _image(data, LOADER_BASE, LOADER_BASE + WINDOW_LEN, "loader.bin", tmp)
+
+
+def stage_image(data, i, tmp):
+    """STAGES[i] decoded at its runtime lattice.
+
+    The bytes written are the ones that land on and after that lattice, so the first decoded
+    bundle is the first whole bundle the copied stage holds.
+    """
+    name, lo, hi, dst = STAGES[i]
+    base = extent(i)[0]
+    skip = base - dst
+    return _image(data[lo + skip:hi], base, base + (hi - lo) + WINDOW_LEN,
+                  ("%s.bin" % stage_label(name)).replace(" ", "-"), tmp)
+
+
+def entry_of(data, i, tmp):
+    """The address the stage before STAGES[i] branches to.
+
+    For the trampoline that is the word the loader stages into its own hand-off bundle. For
+    the rest it is the one branch in the previous stage whose target leaves for this one: more
+    than one, or none, and the chain is not the shape this reads it as, so it raises.
+    """
+    if i == 0:
+        return Op(HANDOFF_OFF, "BRU", u32(data, HANDOFF_OFF)).target
+    lo, hi = extent(i)
+    img = stage_image(data, i - 1, tmp)
+    out = sorted({o.target for a in img.order for o in img.bundles[a].ops
+                  if live_bru(o) and o.target is not None and lo <= o.target < hi})
+    if len(out) != 1:
+        raise ValueError("%s holds %d branch(es) into %s, not one: %s"
+                         % (stage_label(STAGES[i - 1][0]), len(out), stage_label(STAGES[i][0]),
+                            ", ".join("0x%06x" % t for t in out) or "none"))
+    return out[0]
+
+
+def table_rows(data, tmp):
+    """[(name, decode base, entry or None, source offset)] -- the loader first, in chain order."""
+    rows = [(LOADER, LOADER_BASE, None, 0)]
+    for i, (name, lo, _, _) in enumerate(STAGES):
+        rows.append((name, extent(i)[0], entry_of(data, i, tmp), lo))
+    return rows
+
+
+def print_table(rows):
+    for name, base, entry, src in rows:
+        print("%-13s%-12s%-13sflash +0x%04x"
+              % (name, "0x%06x" % base, "in place" if entry is None else "0x%06x" % entry, src))
+
+
+def parse_addr(s):
+    """An address, hex, with or without the `0x`. Every address this tool prints is hex."""
+    try:
+        return int(s.strip(), 16)
+    except ValueError:
+        raise ValueError("not an address: %r" % s)
+
+
+def parse_range(s):
+    """`LO-HI` as a half-open [lo, hi), or a single address as the one bundle there."""
+    if "-" in s[1:]:
+        cut = s.index("-", 1)
+        lo, hi = parse_addr(s[:cut]), parse_addr(s[cut + 1:])
+    else:
+        lo = parse_addr(s)
+        hi = lo + 8
+    if hi <= lo:
+        raise ValueError("empty range: %s" % s)
+    return lo, hi
+
+
+def disassemble(data, stage, rng, tmp):
+    """Print one stage's listing. Returns the process exit status."""
+    if stage == LOADER:
+        img, span = window_image(data, tmp), (LOADER_BASE, LOADER_BASE + WINDOW_LEN)
+        if rng is None:
+            raise ValueError("%s is the whole %d KiB window: give --range, or --list for the "
+                             "stages copied out of it" % (stage_label(stage), WINDOW_LEN >> 10))
+    else:
+        i = stage_index(stage)
+        img, span = stage_image(data, i, tmp), extent(i)
+    lo, hi = rng if rng else span
+    if lo < span[0] or hi > span[1]:
+        raise ValueError("[0x%06x, 0x%06x) is outside %s, which runs at [0x%06x, 0x%06x)"
+                         % (lo, hi, stage_label(stage), span[0], span[1]))
+    text = img.listing(lo, hi)
+    if not text:
+        sys.stderr.write("%s: no bundles decoded in [%#x, %#x)\n" % (PROG, lo, hi))
+        return 1
+    print(text)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog=PROG,
+        description="Disassemble the Transmeta boot loader's stages at the addresses they run at.",
+        epilog="IMAGE is the 64 KiB boot-ROM window the loader runs in place from: bytes "
+               "0x70000-0x80000 of a 512 KiB boot-ROM bank 0, carved from your own dump. "
+               "Each stage is decoded at the address it is copied to, not at the address it "
+               "is stored at.")
+    ap.add_argument("image", metavar="IMAGE", help="the 64 KiB boot-ROM window")
+    ap.add_argument("--list", action="store_true",
+                    help="print the stage table -- where each stage is decoded, where it is "
+                         "entered, and where it comes from in the window")
+    ap.add_argument("--stage", metavar="NAME",
+                    help="which stage to disassemble: loader, trampoline, 2, 3 or 4 "
+                         "(the default is loader)")
+    ap.add_argument("--range", metavar="LO-HI", dest="rng",
+                    help="the address range to disassemble, half-open, in the chosen stage's "
+                         "own runtime addresses; the default is the whole stage")
+    a = ap.parse_args(argv)
+
+    tmp = None
+    try:
+        if a.list and (a.stage or a.rng):
+            raise ValueError("--list prints the table for the whole chain and takes neither "
+                             "--stage nor --range")
+        if not os.path.exists(a.image):
+            raise ValueError("no file at %s" % a.image)
+        data = open(a.image, "rb").read()
+        check_window(data, a.image)
+        tmp = tempfile.mkdtemp(prefix=PROG + ".")
+        if a.list:
+            print_table(table_rows(data, tmp))
+            return 0
+        return disassemble(data, a.stage or LOADER, parse_range(a.rng) if a.rng else None, tmp)
+    except (ValueError, OSError) as e:
+        sys.stderr.write("%s: %s\n" % (PROG, e))
+        return 1
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

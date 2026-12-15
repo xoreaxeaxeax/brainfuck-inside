@@ -1,0 +1,24 @@
+# Firmware images
+*.image
+
+# Build leftovers
+*.o
+*.lst
+*.map
+a.out
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editor and operating-system droppings
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+*~
+*.sw[po]
+.idea/
+.vscode/

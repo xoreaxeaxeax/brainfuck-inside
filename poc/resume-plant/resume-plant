@@ -1,0 +1,183 @@
+#!/usr/bin/env python
+"""resume-plant -- read or write the warm-boot descriptor the native loader trusts.
+
+CMS's boot loader looks for a resume request at guest address 0x400 of its own region, matches a
+128-bit magic in the first four words, and then branches to the address in the descriptor's +0x14
+with one test on it: zero versus non-zero. Writing the descriptor chooses where the loader goes
+after a warm reset.
+
+    sudo python resume-plant                       # read the descriptor, write nothing
+    sudo python resume-plant --plant 0x57270       # the magic plus a chosen resume address
+    sudo python resume-plant --control             # the same, with word 0 off by one bit
+    sudo python resume-plant --clear               # zero it again
+
+Runs under Python 2.6 and later, which is what these parts carry.
+
+The descriptor sits inside CMS's reservation, so the range has to be addressable first:
+`tom-shrink --expose 0x0080 --hold` leaves it so, and the field returns at the next boot.
+
+WHAT IT DOES NOT DO. It does not reset the part. Nothing here happens until a warm reset, and
+after one a planted descriptor sends the loader to the planted address -- which on a part with
+nothing valid there is a boot denial that only a power cycle clears, so run it on a part whose
+outlet you can switch. It never touches flash.
+"""
+import argparse, mmap, os, struct, sys
+
+MAGIC = (0xce4907ed, 0x4f3eca44, 0x6d446f31, 0x12eb5b6d)
+SHIPPED = 0x3e900400                # the descriptor at the shipped geometry of one appliance
+FIELDS = ("magic 0", "magic 1", "magic 2", "magic 3", "flags", "resume address")
+WIDTH = 4 * len(FIELDS)
+
+
+def _span(off, n):
+    return mmap.PAGESIZE * (((off + n - 1) // mmap.PAGESIZE) + 1)
+
+
+def mem_read(path, addr, n):
+    """seek+read, then mmap. `os.pread` arrived in Python 3.3, and a guest of this era carries 2.6."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except EnvironmentError as exc:
+        sys.exit("%s: %s" % (path, exc.strerror))
+    try:
+        try:
+            os.lseek(fd, addr, os.SEEK_SET)
+            data = os.read(fd, n)
+            if len(data) == n:
+                return data
+        except EnvironmentError:
+            pass
+        page = addr - (addr % mmap.PAGESIZE)
+        off = addr - page
+        m = mmap.mmap(fd, _span(off, n), mmap.MAP_SHARED, mmap.PROT_READ, offset=page)
+        try:
+            return m[off:off + n]
+        finally:
+            m.close()
+    finally:
+        os.close(fd)
+
+
+def mem_write(path, addr, data):
+    """mmap, not write(): a kernel built with CONFIG_STRICT_DEVMEM refuses the write()."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except EnvironmentError as exc:
+        sys.exit("%s: %s" % (path, exc.strerror))
+    try:
+        page = addr - (addr % mmap.PAGESIZE)
+        off = addr - page
+        m = mmap.mmap(fd, _span(off, len(data)), mmap.MAP_SHARED,
+                      mmap.PROT_READ | mmap.PROT_WRITE, offset=page)
+        try:
+            m[off:off + len(data)] = data
+            try:
+                m.flush()
+            except EnvironmentError:
+                # msync on a MAP_SHARED mapping of /dev/mem returns EINVAL on Linux 2.6, and the
+                # store is already visible without it -- a fresh mapping of the same page reads
+                # the written bytes back. Raising here aborted a restore that had nothing left
+                # to do, which is the worst place for an exception.
+                pass
+        finally:
+            m.close()
+    finally:
+        os.close(fd)
+
+
+def words(data):
+    return list(struct.unpack("<%dI" % (len(data) // 4), data[:len(data) // 4 * 4]))
+
+
+def report(addr, data):
+    got = words(data)
+    for i, name in enumerate(FIELDS):
+        value = got[i]
+        note = ""
+        if i < 4:
+            note = "  matches" if value == MAGIC[i] else "  expected %08x" % MAGIC[i]
+        print("  +0x%02x  %-14s %08x%s" % (i * 4, name, value, note))
+    if got == [0xffffffff] * len(FIELDS):
+        print("  every word reads all-ones, which is what the reserved range answers while it is "
+              "hidden: expose it first, or this says nothing about the descriptor")
+        return False
+    live = tuple(got[:4]) == MAGIC
+    print("  the magic %s, so the loader %s"
+          % ("matches" if live else "does not match",
+             "reads the rest of this descriptor" if live
+             else "takes the cold-boot path and ignores it"))
+    if live and got[5] == 0:
+        print("  the resume address is zero, which is the one value the loader tests for")
+    return live
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Read or write the warm-boot resume descriptor.")
+    ap.add_argument("--at", default=hex(SHIPPED), metavar="ADDR",
+                    help="the descriptor's physical address (default %s, one appliance's "
+                         "shipped geometry)" % hex(SHIPPED))
+    ap.add_argument("--plant", metavar="ADDR",
+                    help="write the magic and this resume address")
+    ap.add_argument("--control", action="store_true",
+                    help="write the magic with one word off by one bit, alongside --plant's "
+                         "address: the entry that leaves the loader on the cold path")
+    ap.add_argument("--control-set", metavar="HEX",
+                    help="set --control-word's word to this value instead of taking its low bit "
+                         "off. The flip only ever lowers an odd word, and word 3's magic is odd, "
+                         "so a value ABOVE 0x12eb5b6d needs this: an unequal-but-below word and an "
+                         "unequal-but-above one separate a plain equality from a magnitude compare")
+    ap.add_argument("--control-word", type=int, default=0, choices=(0, 1, 2, 3), metavar="N",
+                    help="which magic word --control takes the low bit off, 0 by default. Words "
+                         "0 to 2 each branch straight off their own compare, so a control on one "
+                         "of them is a plain mismatch; word 3's compare reaches a select first, "
+                         "and 0x12eb5b6c is one below its magic rather than merely unequal to it")
+    ap.add_argument("--clear", action="store_true", help="zero the descriptor")
+    ap.add_argument("--mem", default="/dev/mem", help="the physical-memory device")
+    a = ap.parse_args()
+
+    if a.control and not a.plant:
+        sys.exit("--control needs --plant ADDR too: the control differs from the live plant in the "
+                 "magic alone, so both carry the same resume address")
+    addr = int(a.at, 0)
+    print("descriptor at 0x%08x" % addr)
+    before = mem_read(a.mem, addr, WIDTH)
+    report(addr, before)
+
+    if not (a.plant or a.control or a.clear):
+        print("nothing written. --plant ADDR writes the magic and a resume address")
+        return 0
+
+    if a.clear:
+        out = b"\x00" * WIDTH
+    else:
+        magic = list(MAGIC)
+        if a.control:
+            if a.control_set:
+                magic[a.control_word] = int(a.control_set, 16) & 0xffffffff
+            else:
+                magic[a.control_word] ^= 1
+        out = struct.pack("<4I", *magic)
+        out += struct.pack("<I", words(before)[4])          # the flags word, left as found
+        out += struct.pack("<I", int(a.plant, 0))
+
+    mem_write(a.mem, addr, out)
+    if not a.control:
+        print("written:")
+    elif a.control_set:
+        print("written (control, word %d set to %08x)"
+              % (a.control_word, int(a.control_set, 16) & 0xffffffff))
+    else:
+        print("written (control, word %d off by one bit)" % a.control_word)
+    after = mem_read(a.mem, addr, WIDTH)
+    report(addr, after)
+    if after != out:
+        print("  THE WRITE DID NOT TAKE: the descriptor does not hold what was written. The "
+              "range is inside CMS's reservation, so check that it is still exposed")
+        return 1
+    if not a.clear:
+        print("nothing happens until a warm reset. --clear puts it back")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

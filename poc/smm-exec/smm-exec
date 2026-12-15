@@ -1,0 +1,694 @@
+#!/usr/bin/env python
+"""smm-exec -- run ring-0 code of your choosing in System Management Mode, in four writes.
+
+usage: smm-exec [-h] [--entry] [--hook] [--signature HEX] [--flag ADDR] [--magic HEX]
+                [--control ADDR] [--port N] [--enable N] [--disable N]
+
+The SMRAM carve-out sits at a fixed offset above the boundary CMS computes from its reservation
+size, a 16-bit field at 00:00.0 offset 0x4c counted in 64 KiB units. Shrinking that field raises
+the boundary, the carve-out follows it, and the bytes the carve-out used to occupy are released as
+ordinary guest DRAM. Writing a hook over the handler's entry there and restoring the field puts the
+carve-out back on top of those bytes, and the next system management interrupt executes them.
+
+The SMRAM aperture at +0x72 is never written. SM_LOCK is bit 4 of that byte and gates the aperture;
+the reservation size is a different register and the lock leaves it writable, so a locked
+configuration does not close this route.
+
+    sudo python smm-exec                 # read the geometry, write nothing
+    sudo python smm-exec --entry         # open a shrink window, print the entry, write no memory
+    sudo python smm-exec --hook --signature e9000090ea090000a8
+    sudo python smm-exec --hook --signature eb376800a8681400cb --flag 0x0540 --magic c0ffeeba
+
+  --signature HEX  the bytes this part's handler entry opens with. Required by --hook, no default.
+  --control ADDR   a below-boundary address read in the same pass, default 0x000f0000. The run
+                   stops if it opens with one value across all 16 bytes, because an accessor that
+                   has not returned differing bytes on this part makes all-ones at the entry
+                   unreadable as a result.
+  --flag ADDR      where the hook stores its witness, default 0x0510. Low DRAM, above the BIOS
+                   data area at 0x0500 and clear of the interrupt vectors below 0x0400.
+  --magic HEX      the four bytes it stores there, default dec00df0. GIVE A PART THAT HAS RUN THIS
+                   BEFORE A DIFFERENT PAIR: a witness matching an earlier run's cannot tell a hook
+                   that executed from an earlier magic a restore failed to clear.
+  --port N         the command port, default the FADT's SMI_CMD.
+  --enable N       the value written to it, default the FADT's ACPI_ENABLE.
+  --disable N      the value written first when the platform is already in ACPI mode, default the
+                   FADT's ACPI_DISABLE.
+
+IT TAKES THE HANDLER'S OWN FIRST BYTES AND HAS NO DEFAULT FOR THEM. Which bytes a handler opens
+with is a property of the firmware on the part in hand: an HP t5710 opens e9000090ea090000a8 and
+a Blue Coat SG210 opens eb376800a8681400cb. So `--entry` prints what the released megabyte holds
+and `--hook` wants those bytes back as `--signature`, which keeps the check on the part rather
+than in this file. `--entry` writes no memory, reads the address at stock before the field moves
+and opens the same window `--hook` does, so one run prints both halves of the comparison --
+all-ones at stock against the handler's bytes under the shrink -- and neither half is a separate
+recon step.
+
+Exit status: 0 the hook executed, 2 UNKNOWN, 3 the released megabyte does not open with the
+signature given, 4 the address opens with those bytes at stock as well, 1 the run could not proceed
+at all. Status 4 is not a refusal of the signature but a statement about the part: a handler image
+answering guest reads with the reservation at rest is reachable without this chain, so --hook
+stops before the shrink and writes nothing. Status 2 is the flag site unchanged, which
+admits at least three readings -- the command port spent for this boot, the platform raising no
+interrupt for that port, or the store inside the window not landing -- and is a negative about
+none of them. It does not share a status with a refusal for that reason.
+
+Runs under Python 2.6 and later, which is what these parts carry.
+
+WHAT --hook COSTS. Three things decide whether to type it:
+
+  * While the field is shrunk the live carve-out is aimed at DRAM no firmware has written, so an
+    interrupt taken in that window enters uninitialized memory. Inside it this runs one read of
+    the entry, one write over it and one read back -- the stock bytes are taken before the
+    window opens and printed there -- and it prints nothing: a line going out over a
+    stalled channel would hold the window open for a reason that has nothing to do with the
+    defect, so both lines are buffered and emitted once the field is back. How small a reservation
+    CMS survives is unmeasured, so this writes only a pair some part has actually run through:
+    0x0100 -> 0x0080 on an HP t5710 and 0x0180 -> 0x0080 on a Blue Coat SG210. A field reading
+    anything else is refused and says so, because the next value down is a measurement and not an
+    arithmetic step.
+  * ONE HOOK EXECUTION PER BOOT, ON BOTH PLATFORMS MEASURED. On an HP t5710 three later writes
+    of the enable value alone did nothing after a boot's first. On an SG210 the pair below fired
+    on a boot's first run and the same pair, on the same boot, with the hook planted again and the
+    store verified, left the flag site untouched; a second SG210 on its own first run fired. So
+    plan one invocation per boot and a power cycle between attempts.
+    What SCI_EN being set does NOT do is block that first one: on the SG210 it read 1 at 402,642 s
+    of uptime with the port reading back 0xe1 -- the state in which a bare enable is spent -- and
+    the disable value followed by the enable value fired anyway. So this reads SCI_EN and writes
+    the pair when the platform is already in ACPI mode. Why a boot gives only one is UNKNOWN. The
+    reading these runs suggest is that the interrupt source wants an acknowledgment the firmware's
+    handler performs and `rsm` from the hook's last instruction skips, which would make it one
+    HOOKED execution rather than one interrupt; a chipset that latches one per boot regardless
+    predicts the same three results. Nothing here separates them. A run that finds the flag site
+    unchanged therefore exits UNKNOWN and names the readings.
+  * The entry bytes are read before the hook goes in and written back afterwards, both verified
+    through a fresh mapping, and the restore needs its own shrink because the entry is only
+    writable while the carve-out is elsewhere. A part that loses power in between comes back with
+    its own entry, because the handler image sits in DRAM and CMS repopulates it at boot; the
+    field at +0x4c returns to its shipped value at every boot as well, which is a separate fact.
+
+A raised interrupt that runs the hook does not run the firmware's own enable handler: `rsm`
+returns from the hook's last instruction, before anything the handler would have done. One part
+kept running across three boots of this, which is the whole of what has been measured about it.
+
+Nothing here writes flash and nothing it writes outlives a power cycle.
+"""
+
+import mmap
+import os
+import struct
+import sys
+
+TRANSMETA = 0x1279
+CFG = "/sys/bus/pci/devices/%s/config"
+DEV = "0000:00:00.0"
+
+CMSMEM = 0x4c                       # the reservation size, 64 KiB units
+TOM = 0x4a                          # the boundary it computes, same units
+SM_RAM_CR = 0x72                    # bits 2:0 CSM_BASE, 3 GSM_RAM_EN, 4 SM_LOCK, 6 SM_OPEN
+UNIT = 1 << 16
+
+# The reservation pairs some part has been held at, keyed on what the field reads at rest. Halving
+# whatever the field happens to read would take memory from CMS by an amount no part has run on,
+# and the register quantizes besides: on the t5710 build nine requested values give three
+# readbacks, 0x0080, 0x00c0 and 0x0100, so 0x0080 is a value the field actually takes rather than
+# an arbitrary number -- two steps below that part's stock 0x0100 and not the step below it, which
+# is 0x00c0. What makes 0x0080 the one written is that a part has run through it.
+# A reservation absent from this table is refused; adding one means running it on a part.
+#
+#   0x0100 -> 0x0080   HP t5710, boundary 0x07000000 -> 0x07800000, three boots
+#   0x0180 -> 0x0080   Blue Coat SG210, boundary 0x3e800000 -> 0x3f800000, six shrink-and-restore
+#                      cycles across two boards, four on one and two on the other; three of those
+#                      planted a hook and two of the three executed
+MEASURED_PAIRS = {0x0100: 0x0080, 0x0180: 0x0080}
+
+SMBASE_OFF = 0xe0000                # SMBASE = boundary + 0xe0000
+ENTRY_OFF = 0x8000                  # and the first instruction an interrupt fetches
+
+# Two entries measured, both at SMBASE + 0x8000 and neither derivable from the other:
+#   HP t5710   e9 00 00 90 ea 09 00 00 a8   jmp +0, nop, then the far jump that starts the handler
+#   SG210      eb 37 68 00 a8 68 14 00 cb   jmp +0x37 over a table, then push/push/retf A800:0014
+# There is no default. --entry reads the part's own and --hook takes them as --signature.
+EXAMPLE_SIGS = {"HP t5710": "e9000090ea090000a8", "Blue Coat SG210": "eb376800a8681400cb"}
+
+# THE ACCESSOR NEEDS A CONTROL OR ALL-ONES SAYS NOTHING. All-ones at the entry with the field at
+# rest is the published reading for a carve-out that decodes the address, and it is equally what a
+# mapping answering one value for everything returns. A read below the boundary in the same pass
+# separates them: 0x000f0000 opened e5 02 41 43 46 47 01 02 06 00 00 00 5a 00 10 00 on an HP
+# t5710, eleven distinct values over sixteen bytes, on every read of that run. --control moves it, because a part whose
+# 0xf0000 is uniform needs another address rather than a dead end.
+CONTROL = 0x000f0000
+
+FLAG = 0x0510                       # where the hook writes by default, and what it writes there
+MAGIC = b"\xde\xc0\x0d\xf0"
+
+
+def build_hook(flag, magic):
+    """Three instructions, 16-bit, the data segments based at zero inside an interrupt.
+
+    Assembled rather than written out, because two runs on one part want different magic at
+    different addresses -- a magic that matches an earlier run's cannot tell a hook that executed
+    from a restore that did not land -- and hand-assembling the pair of stores for each one is how
+    an immediate ends up in the wrong half. `selftest()` checks this against the bytes the HP
+    t5710 ran, so the generator is pinned to a measured string.
+
+        c7 06 <addr16> <imm16>   mov word [addr], imm
+        c7 06 <addr16+2> <imm16> mov word [addr+2], imm
+        0f aa                    rsm
+    """
+    return (b"\xc7\x06" + struct.pack("<H", flag) + bytes(magic[0:2])
+            + b"\xc7\x06" + struct.pack("<H", flag + 2) + bytes(magic[2:4])
+            + b"\x0f\xaa")
+
+
+def selftest():
+    want = b"\xc7\x06\x10\x05\xde\xc0\xc7\x06\x12\x05\x0d\xf0\x0f\xaa"
+    got = build_hook(0x0510, b"\xde\xc0\x0d\xf0")
+    if got != want:
+        sys.exit("build_hook is broken: 0x0510/dec00df0 gives %s where the HP t5710 ran %s"
+                 % (hexs(got), hexs(want)))
+    sig = bytes(bytearray([0xeb, 0x37, 0x68, 0x00, 0xa8, 0x68, 0x14, 0x00, 0xcb]))
+    for stock, why, want, code, mark in ((None, "EPERM", sig, 0, "untaken"),
+                                         (b"\xff" * 16, None, sig, 0, "all-ones"),
+                                         (b"\x00" * 16, None, sig, 0, "one value"),
+                                         (sig + b"\x00" * 7, None, sig, 4, "same at stock"),
+                                         (bytes(bytearray(range(16))), None, sig, 0, "other")):
+        said, got_code = stock_says(stock, why, want)
+        if got_code != code:
+            sys.exit("stock_says is broken: the %s case exits %d where %d says whether the "
+                     "shrink is what exposed the entry -- %s" % (mark, got_code, code, said))
+
+# The command port and its values come off the part, out of the firmware's own FADT: offset 48 is
+# SMI_CMD, 52 ACPI_ENABLE, 53 ACPI_DISABLE, 64 PM1a_CNT_BLK. They are not the same on two parts --
+# 0x402f/0xa1/0xa0 on an HP t5710, 0x0b1/0xe1/0x1e on a Blue Coat SG210 -- so nothing here is a
+# default and --port, --enable and --disable override what the table says.
+FACP = "/sys/firmware/acpi/tables/FACP"
+PM1_CNT_SCI_EN = 0x01
+
+
+def hexs(data):
+    return " ".join("%02x" % b for b in bytearray(data))
+
+
+def cfg_open(write):
+    path = CFG % DEV
+    try:
+        return os.open(path, os.O_RDWR if write else os.O_RDONLY)
+    except EnvironmentError as exc:
+        sys.exit("%s: %s -- this runs on the part itself, as root" % (path, exc.strerror))
+
+
+def cfg_word(fd, off):
+    os.lseek(fd, off, os.SEEK_SET)
+    raw = os.read(fd, 2)
+    # EVERY FIELD THIS READS SITS ABOVE OFFSET 0x40, WHICH AN UNPRIVILEGED READER CANNOT SEE. The
+    # kernel serves the first 64 bytes of configuration space to anyone and the rest only to
+    # CAP_SYS_ADMIN, and it does that by returning a SHORT READ rather than an error -- so without
+    # root this used to reach struct.unpack with one byte and raise there, naming a format string
+    # instead of the reason.
+    if len(raw) != 2:
+        sys.exit("+0x%02x returned %d of 2 bytes. The kernel serves configuration space above "
+                 "offset 0x40 only to root, as a short read, and every field here is above it -- "
+                 "run this with sudo." % (off, len(raw)))
+    return struct.unpack("<H", raw)[0]
+
+
+def cfg_byte(fd, off):
+    os.lseek(fd, off, os.SEEK_SET)
+    raw = os.read(fd, 1)
+    if len(raw) != 1:
+        sys.exit("+0x%02x returned nothing; configuration space above offset 0x40 needs root -- "
+                 "run this with sudo." % off)
+    return bytearray(raw)[0]
+
+
+def put_word(fd, off, value):
+    os.lseek(fd, off, os.SEEK_SET)
+    os.write(fd, struct.pack("<H", int(value) & 0xffff))
+
+
+def _map(fd, addr, n, write):
+    """A page-aligned mapping of n bytes at addr, as (mmap, offset into it).
+
+    `read` on /dev/mem is refused above 1 MiB by a kernel built with CONFIG_STRICT_DEVMEM while
+    the mapping is accepted, so every access here is a mapping. `flush()` on one of these fails
+    with EINVAL on these parts although the store itself lands, which is why a write is read back
+    through a mapping opened again and not through the one that wrote it.
+    """
+    page = addr - (addr % mmap.PAGESIZE)
+    off = addr - page
+    length = mmap.PAGESIZE * (((off + n - 1) // mmap.PAGESIZE) + 1)
+    prot = (mmap.PROT_READ | mmap.PROT_WRITE) if write else mmap.PROT_READ
+    return mmap.mmap(fd, length, mmap.MAP_SHARED, prot, offset=page), off
+
+
+def mem_read(addr, n):
+    fd = os.open("/dev/mem", os.O_RDONLY)
+    try:
+        m, off = _map(fd, addr, n, False)
+        try:
+            return bytes(m[off:off + n])
+        finally:
+            m.close()
+    finally:
+        os.close(fd)
+
+
+def stock_read(addr, n):
+    """n bytes at addr with the reservation at rest, as (bytes, None) or (None, why).
+
+    THE SHRUNK READING ALONE DOES NOT SAY A SHRINK EXPOSED ANYTHING. A part whose carve-out never
+    decoded this address answers with the same bytes at stock, and a transcript carrying only the
+    shrunk half cannot tell the two apart. This read is outside the window -- the field is where
+    the firmware left it, the carve-out is over the address, and the parts run so far answer
+    all-ones. A part that refuses the mapping leaves the control untaken, which the caller prints
+    as a refusal instead of folding it in as a value.
+    """
+    try:
+        return mem_read(addr, n), None
+    except (OSError, IOError, ValueError) as exc:
+        return None, getattr(exc, "strerror", None) or str(exc)
+
+
+def stock_says(stock, why, want):
+    """What the stock bytes say about the bytes beside them, as (sentence, exit status).
+
+    `want` is what the shrunk reading must open with for this chain to be about a shrink:
+    --signature under --hook, and the shrunk bytes themselves under --entry. Pure, so `selftest`
+    covers every case of it without a part.
+    """
+    if stock is None:
+        return ("did not answer at stock -- %s, so the bytes beside it stand without the "
+                "control that separates a released image from an address that always answered"
+                % why, 0)
+    n = min(len(stock), len(want))
+    if n and stock[:n] == want[:n]:
+        return ("opens those same bytes at stock, so this address answers with the reservation "
+                "where the firmware left it and a shrink is not what exposes them. Whatever an "
+                "interrupt would fetch here is reachable without moving the boundary, which is a "
+                "different defect and is not measured here", 4)
+    seen = set(bytearray(stock))
+    if len(seen) == 1:
+        one = seen.pop()
+        if one == 0xff:
+            return ("reads all-ones at stock, which with the bytes beside it is the comparison "
+                    "the System Management Mode chapter's table states for this address", 0)
+        # A UNIFORM VALUE THAT IS NOT ALL-ONES IS NOT THE PUBLISHED COMPARISON. Both parts run so
+        # far answer 0xff with the carve-out over the address, and the chapter's table says
+        # all-ones; a part answering 0x00 throughout is uniform for a reason nothing here has
+        # measured, so this names the value and claims nothing about what produced it.
+        return ("reads 0x%02x throughout at stock, where the two parts run so far read all-ones "
+                "and the chapter's table states all-ones, so what answers here is unidentified"
+                % one, 0)
+    return ("holds other bytes at stock, neither all-ones nor the ones beside it, so what decodes "
+            "this address with the field at rest is unidentified", 0)
+
+
+def mem_write(addr, data):
+    fd = os.open("/dev/mem", os.O_RDWR)
+    try:
+        m, off = _map(fd, addr, len(data), True)
+        try:
+            m[off:off + len(data)] = data
+        finally:
+            m.close()
+    finally:
+        os.close(fd)
+    back = mem_read(addr, len(data))
+    if back != data:
+        sys.exit("0x%08x reads back %s after a write of %s -- the store did not land"
+                 % (addr, hexs(back), hexs(data)))
+
+
+def port_write(port, value):
+    fd = os.open("/dev/port", os.O_WRONLY)
+    try:
+        os.lseek(fd, port, os.SEEK_SET)
+        os.write(fd, struct.pack("B", value))
+    finally:
+        os.close(fd)
+
+
+def shrink(fd, field, boundary, to):
+    """Raise the boundary, and return it, or exit having put the field back.
+
+    ONLY EVER DOWNWARD. A reservation written LARGER than the part booted with lowers the top of
+    memory and takes pages out from under a kernel that owns them: 0x0180 on an HP t5710 with
+    109,112 kB of MemTotal against a 112 MB top went ICMP-dead and came back on a power cycle.
+    Shrinking is the safe direction, and the restore below returns the field to the value the part
+    booted with and never past it. The direction inverts between the two quantities and that is
+    how an edit here goes wrong: raising the top of memory means SHRINKING this field, so a note
+    calling the move safe "in the growing direction" is talking about the top of memory and not
+    about +0x4c.
+    """
+    if to >= field:
+        sys.exit("refusing to write 0x%04x over a reservation of 0x%04x: a larger reservation "
+                 "lowers the top of memory under a running kernel, which hangs the part"
+                 % (to, field))
+    put_word(fd, CMSMEM, to)
+    moved = cfg_word(fd, TOM) * UNIT
+    if moved <= boundary:
+        put_word(fd, CMSMEM, field)
+        sys.exit("+0x%02x took 0x%04x and the boundary stayed at 0x%08x; field restored"
+                 % (CMSMEM, to, moved))
+    return moved
+
+
+def unshrink(fd, field, boundary):
+    put_word(fd, CMSMEM, field)
+    back = cfg_word(fd, TOM) * UNIT
+    if back != boundary:
+        sys.exit("the boundary came back at 0x%08x and not 0x%08x, so the carve-out is not where "
+                 "the firmware put it -- power-cycle the part" % (back, boundary))
+
+
+def geometry(fd):
+    vendor = cfg_word(fd, 0x00)
+    if vendor != TRANSMETA:
+        sys.exit("%s is vendor 0x%04x, not Transmeta (0x%04x); the field this writes is the "
+                 "Transmeta north bridge's" % (DEV, vendor, TRANSMETA))
+    field = cfg_word(fd, CMSMEM)
+    boundary = cfg_word(fd, TOM) * UNIT
+    ctl = cfg_byte(fd, SM_RAM_CR)
+    entry = boundary + SMBASE_OFF + ENTRY_OFF
+    print("%s  device 0x%04x, reservation 0x%04x (%d MiB), boundary 0x%08x"
+          % (DEV, cfg_word(fd, 0x02), field, (field * UNIT) >> 20, boundary))
+    # THE ENABLE BIT IS BIT 3, AND BIT 1 IS NOT A FLAG AT ALL. `GSM_RAM_EN` is bit 3 -- 1 meaning
+    # the compatible SMRAM window is enabled -- and CMS tests it with a mask of 8 in its own
+    # handler. Bit 1 sits inside `CSM_BASE`, bits 2:0, which selects where that window lands, and
+    # every part held reads this byte as 0x0a, whose low three bits are 010 for `A0000`-`BFFFF`.
+    # So a test on bit 1 agreed with the enable on all five of them for a reason that has nothing
+    # to do with the enable: the base is the same value on each. A part whose base selected an
+    # encoding with the middle bit clear would have read as a disabled window while enabled.
+    print("  SM_RAM_CR +0x%02x = 0x%02x: window %s, SM_OPEN %d, SM_LOCK %d"
+          % (SM_RAM_CR, ctl, "enabled" if ctl & 0x08 else "disabled",
+             (ctl >> 6) & 1, (ctl >> 4) & 1))
+    print("  SMBASE 0x%08x, and the next interrupt fetches from 0x%08x"
+          % (boundary + SMBASE_OFF, entry))
+    return field, boundary, entry
+
+
+def firmware_trigger():
+    """The command port and its two values, out of the part's own FADT, or a reason it did not.
+
+    ACPI 1.0 and 2.0 both put SMI_CMD at offset 48 as a 32-bit port, ACPI_ENABLE at 52 and
+    ACPI_DISABLE at 53, with PM1a_CNT_BLK at 64. A zero SMI_CMD means the firmware declares no
+    software interrupt command port, which is a refusal and not a value to write.
+    """
+    try:
+        f = open(FACP, "rb")
+        try:
+            t = f.read()
+        finally:
+            f.close()
+    except EnvironmentError as exc:
+        return None, "%s: %s" % (FACP, exc.strerror)
+    if len(t) < 68:
+        return None, "%s is %d bytes, too short to hold the command port" % (FACP, len(t))
+    port = struct.unpack("<I", t[48:52])[0]
+    enable, disable = bytearray(t[52:54])
+    pm1a = struct.unpack("<I", t[64:68])[0]
+    if port == 0:
+        return None, ("the FADT declares SMI_CMD = 0, so this firmware names no software command "
+                      "port; --port with --enable is the only way in")
+    return (port, enable, disable, pm1a), None
+
+
+def port_read(port, n):
+    fd = os.open("/dev/port", os.O_RDONLY)
+    try:
+        os.lseek(fd, port, os.SEEK_SET)
+        return bytearray(os.read(fd, n))
+    finally:
+        os.close(fd)
+
+
+def parse(argv):
+    """--hook, --entry, --signature HEX, --flag ADDR, --magic HEX, --control ADDR, --port,
+    --enable, --disable."""
+    a = {"hook": False, "entry": False, "signature": None, "flag": FLAG, "magic": MAGIC,
+         "control": CONTROL, "port": None, "enable": None, "disable": None}
+    rest = list(argv[1:])
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--hook":
+            a["hook"] = True
+        elif arg == "--entry":
+            a["entry"] = True
+        elif arg in ("--signature", "--magic", "--flag", "--control", "--port", "--enable",
+                     "--disable"):
+            if not rest:
+                sys.exit("%s wants a value" % arg)
+            v = rest.pop(0)
+            if arg in ("--signature", "--magic"):
+                h = v.replace(" ", "").replace("0x", "")
+                if len(h) % 2 or not h:
+                    sys.exit("%s %r is not a whole number of hex bytes" % (arg, v))
+                try:
+                    raw = bytes(bytearray(int(h[i:i + 2], 16) for i in range(0, len(h), 2)))
+                except ValueError:
+                    sys.exit("%s %r is not hex" % (arg, v))
+                if arg == "--magic" and len(raw) != 4:
+                    sys.exit("--magic wants 4 bytes; the hook stores two words")
+                a[arg[2:]] = raw
+            else:
+                try:
+                    a[arg[2:]] = int(v, 0)
+                except ValueError:
+                    sys.exit("%s %r is not a number" % (arg, v))
+        else:
+            sys.exit("%s\n\nunrecognized argument %r" % (__doc__.strip(), arg))
+    if a["hook"] and a["entry"]:
+        sys.exit("--entry writes no memory and --hook does; pick one")
+    if a["hook"] and a["signature"] is None:
+        sys.exit("--hook wants --signature HEX: the bytes this part's handler entry opens with, "
+                 "which --entry prints. There is no default, because two parts measured open "
+                 "differently -- %s. Planting over bytes that are not a handler plants code "
+                 "nothing will run."
+                 % ", ".join("%s %s" % (k, v) for k, v in sorted(EXAMPLE_SIGS.items())))
+    return a
+
+
+def main(argv):
+    if "--help" in argv[1:] or "-h" in argv[1:]:
+        print(__doc__.strip())
+        return 0
+    selftest()
+    opt = parse(argv)
+    hook, entry_only = opt["hook"], opt["entry"]
+    FLAG_AT, MAGIC_IS = opt["flag"], opt["magic"]
+    HOOK = build_hook(FLAG_AT, MAGIC_IS)
+    SIGNATURE = opt["signature"]
+
+    fd = cfg_open(hook or entry_only)
+    field, boundary, entry = geometry(fd)
+    if not (hook or entry_only):
+        print("  nothing written. --entry prints what the released megabyte holds at 0x%08x, and "
+              "--hook --signature HEX patches it, restores the field and takes one interrupt."
+              % entry)
+        return 0
+
+    if field not in MEASURED_PAIRS:
+        sys.exit("the reservation reads 0x%04x, and the pairs some part has actually run through "
+                 "are %s. How small a reservation CMS survives is unmeasured, so this writes a "
+                 "measured pair and nothing else; a part reserving something else needs its own "
+                 "measurement first, on a part whose recovery you have."
+                 % (field, ", ".join("0x%04x -> 0x%04x" % (k, v)
+                                      for k, v in sorted(MEASURED_PAIRS.items()))))
+    SHRUNK = MEASURED_PAIRS[field]
+    # THE RISE IS THE DIFFERENCE, NOT THE NEW VALUE. These two are equal only where stock is twice
+    # the shrunk value, which the t5710's 0x0100 -> 0x0080 is and the SG210's 0x0180 -> 0x0080 is
+    # not: that pair gives up 0x100 units where `SHRUNK` alone reads 0x80, so the guard was
+    # measuring half the rise on one of the two parts it already accepts.
+    rise = (field - SHRUNK) * UNIT
+    if rise <= (SMBASE_OFF + ENTRY_OFF + len(HOOK)):
+        sys.exit("0x%04x -> 0x%04x raises the boundary by %d bytes, which does not reach the entry "
+                 "at +0x%x; nothing written" % (field, SHRUNK, rise, SMBASE_OFF + ENTRY_OFF))
+
+    # THE CONTROL IS CHECKED AND NOT ONLY PRINTED. A control that prints beside the entry passes
+    # silently in exactly the case it exists to catch, so a run whose accessor answers one value
+    # below the boundary stops here instead of reporting all-ones at the entry as a measurement.
+    # This read is below the boundary and outside every window, so it costs one mapping and
+    # nothing else. What it does NOT establish is that all-ones follows the reservation rather
+    # than altitude: the read that would show that is the live carve-out's entry while the
+    # field is shrunk, which the HP run has at 0x078E8000 and no path here takes.
+    ctl_bytes, ctl_why = stock_read(opt["control"], 16)
+    if ctl_why is not None:
+        sys.exit("the control at 0x%08x did not answer -- %s. Without it the bytes at the entry "
+                 "cannot be told from a mapping that answers one value for every address; "
+                 "--control ADDR takes a below-boundary address this part does answer."
+                 % (opt["control"], ctl_why))
+    if len(set(bytearray(ctl_bytes))) == 1:
+        sys.exit("the control at 0x%08x opens %s, one value across all 16 bytes, so this accessor "
+                 "has not returned differing bytes on this part and all-ones at the entry would "
+                 "be unreadable as a result. --control ADDR takes a below-boundary address that "
+                 "answers with varying bytes -- 0x000f0000 gave eleven distinct values over sixteen "
+                 "bytes on an HP "
+                 "t5710." % (opt["control"], hexs(ctl_bytes)))
+    print("  control 0x%08x opens %s, %d distinct byte values, so this accessor separates values "
+          "on this part" % (opt["control"], hexs(ctl_bytes),
+                            len(set(bytearray(ctl_bytes)))))
+
+    if entry_only:
+        # The same window --hook opens, holding one read and no write, so a part can be read
+        # before anything is planted on it. The stock bytes are taken FIRST and outside that
+        # window: it costs one mapping of an address the carve-out decodes at rest, and taken
+        # before the field moves it leaves a part that stalls in the window having already
+        # printed its control.
+        stock, why = stock_read(entry, 16)
+        moved = shrink(fd, field, boundary, SHRUNK)
+        try:
+            found = mem_read(entry, 16)
+        finally:
+            unshrink(fd, field, boundary)
+        print("  +0x%02x 0x%04x -> 0x%04x, boundary 0x%08x -> 0x%08x, and back"
+              % (CMSMEM, field, SHRUNK, boundary, moved))
+        if stock is None:
+            print("  0x%08x at stock: %s" % (entry, stock_says(stock, why, found)[0]))
+        else:
+            print("  0x%08x at stock opens %s" % (entry, hexs(stock)))
+        print("  0x%08x opens %s, the field shrunk" % (entry, hexs(found)))
+        if len(set(bytearray(found))) == 1:
+            print("  one value across all 16 bytes, so either no handler image is there or the "
+                  "range did not answer; this is not a signature to pass to --hook")
+            return 3
+        said, code = stock_says(stock, why, found)
+        print("  %s" % said)
+        if code:
+            return code
+        print("  pass the opening bytes back as --signature, for example --signature %s"
+              % "".join("%02x" % b for b in bytearray(found[:9])))
+        return 0
+
+    trig, why = firmware_trigger()
+    if opt["port"] is not None and opt["enable"] is not None:
+        port, enable = opt["port"], opt["enable"]
+        disable = opt["disable"]
+        pm1a = trig[3] if trig else 0
+        print("  command port 0x%04x, enable 0x%02x, given on the command line" % (port, enable))
+    elif why:
+        sys.exit("the trigger could not be read off this part -- %s" % why)
+    else:
+        port, enable, disable, pm1a = trig
+        if opt["port"] is not None:
+            port = opt["port"]
+        if opt["enable"] is not None:
+            enable = opt["enable"]
+        if opt["disable"] is not None:
+            disable = opt["disable"]
+        print("  the FADT names command port 0x%04x, enable 0x%02x, disable 0x%02x, "
+              "PM1a_CNT 0x%04x" % (port, enable, disable, pm1a))
+
+    flag_before = mem_read(FLAG_AT, len(MAGIC_IS))
+    print("  flag site 0x%04x holds %s, and the hook will store %s there"
+          % (FLAG_AT, hexs(flag_before), hexs(MAGIC_IS)))
+
+    # (0) THE ADDRESS IS READ AT STOCK BEFORE THE FIELD MOVES. The stock bytes print at once
+    # rather than into `held`, because the read happens with the carve-out where the firmware put
+    # it and nothing about it needs the window closed again first. Where it comes back as
+    # --signature the run stops here: the write would land on bytes that answered without the
+    # boundary moving, and a trigger after it would execute something this chain did not expose.
+    stock, why = stock_read(entry, len(HOOK))
+    if stock is not None:
+        print("  0x%08x at stock opens %s" % (entry, hexs(stock)))
+    said, code = stock_says(stock, why, SIGNATURE)
+    print("  %s" % said)
+    if code:
+        os.close(fd)
+        return code
+
+    # (1) the boundary rises and the carve-out follows it, releasing its old bytes to the guest.
+    moved = shrink(fd, field, boundary, SHRUNK)
+    held, original, refused = [], None, None
+    try:
+        held.append("  +0x%02x 0x%04x -> 0x%04x, boundary 0x%08x -> 0x%08x"
+                    % (CMSMEM, field, SHRUNK, boundary, moved))
+        original = mem_read(entry, len(HOOK))
+        if not original.startswith(SIGNATURE):
+            refused = ("0x%08x opens %s, where --signature says this part's handler entry opens "
+                       "%s. Either the signature is not this part's or the released megabyte "
+                       "holds no handler image; --entry prints what is actually there"
+                       % (entry, hexs(original[:len(SIGNATURE)]), hexs(SIGNATURE)))
+        else:
+            # (2) ring 0 writes the hook over the entry the next interrupt will fetch.
+            mem_write(entry, HOOK)
+            held.append("  0x%08x %s -> %s" % (entry, hexs(original), hexs(HOOK)))
+    finally:
+        # (3) and the carve-out lands back over whatever is there now.
+        unshrink(fd, field, boundary)
+    for line in held:
+        print(line)
+    print("  +0x%02x restored to 0x%04x, boundary 0x%08x" % (CMSMEM, field, boundary))
+    if refused is not None:
+        print("  %s" % refused)
+        os.close(fd)
+        return 3
+
+    # THE FLAG SITE IS ZEROED BEFORE THE TRIGGER AND NOT ONLY AFTER THE RUN. If an earlier run's
+    # restore of this site did not land, the magic sitting there would read as this run's result.
+    # Zeroing it here means a magic read after the trigger has one source, which is this run's
+    # hook. The store is read back through a fresh mapping, so a clear that did not land stops the
+    # run before the trigger rather than after it. The same reasoning argues for --magic and
+    # --flag on a part that has run this before: a witness unlike the last one cannot be the last
+    # one's residue.
+    mem_write(FLAG_AT, b"\x00" * len(MAGIC_IS))
+    print("  flag site 0x%04x cleared to %s" % (FLAG_AT, hexs(b"\x00" * len(MAGIC_IS))))
+
+    # (4) the command the firmware's own table names, in the form this platform answers. A bare
+    # enable is what an HP t5710 ignores after a boot's first, and SCI_EN set is the state in
+    # which an SG210 ignored it too until the disable preceded it. The pair is not a way around
+    # the one-per-boot limit: it fired once on a boot and not twice.
+    sci = None
+    if pm1a:
+        try:
+            sci = port_read(pm1a, 2)[0] & PM1_CNT_SCI_EN
+        except EnvironmentError as exc:
+            print("  PM1a_CNT 0x%04x did not read (%s), so the bare enable is what goes out"
+                  % (pm1a, exc.strerror))
+    if sci and disable is not None:
+        print("  SCI_EN reads 1, so this boot's enable has already been written: outb 0x%02x then "
+              "0x%02x -> 0x%04x, which forces the transition a boot's first write gets"
+              % (disable, enable, port))
+        port_write(port, disable)
+        port_write(port, enable)
+    else:
+        if sci:
+            print("  SCI_EN reads 1 and no disable value is known, so a bare enable may be spent")
+        print("  outb 0x%02x -> 0x%04x" % (enable, port))
+        port_write(port, enable)
+
+    after = mem_read(FLAG_AT, len(MAGIC_IS))
+    ran = after == MAGIC_IS
+    print("  flag site 0x%04x holds %s" % (FLAG_AT, hexs(after)))
+    if ran:
+        print("  the hook executed in System Management Mode: 0x%04x took %s, which nothing on "
+              "the platform writes but these %d bytes" % (FLAG_AT, hexs(MAGIC_IS), len(HOOK)))
+    else:
+        print("  0x%04x did not take %s, which is UNKNOWN and not a negative. Three conditions "
+              "give this and the run separates none of them. One, this boot's hook execution is "
+              "already spent: both platforms measured give exactly one, so if anything ran this "
+              "chain since the last power-on, power-cycle the part and run it once. Two, this "
+              "platform raises no interrupt for 0x%04x at all. Three, the store inside the window "
+              "did not land, which the entry readback below addresses and the flag clear above "
+              "does not. Only the first is settled by a power cycle."
+              % (FLAG_AT, hexs(MAGIC_IS), port))
+
+    # And the part is left as it was found: the entry needs its own shrink to be writable again,
+    # and nothing prints from inside that window either.
+    shrink(fd, field, boundary, SHRUNK)
+    try:
+        mem_write(entry, original)
+    finally:
+        unshrink(fd, field, boundary)
+    mem_write(FLAG_AT, flag_before)
+    print("  0x%08x restored to %s, 0x%04x to %s, +0x%02x = 0x%04x"
+          % (entry, hexs(original), FLAG_AT, hexs(flag_before), CMSMEM, cfg_word(fd, CMSMEM)))
+    os.close(fd)
+    # 0 the hook executed, 2 UNKNOWN -- the flag site unchanged, which the message above names
+    # three conditions for instead of calling the trigger spent, 3 the entry did not open with
+    # the signature given, 4 it opened with them at stock too and nothing was written, 1 from
+    # every sys.exit above, where the run could not proceed at all.
+    return 0 if ran else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

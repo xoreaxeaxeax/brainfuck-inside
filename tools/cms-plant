@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""Compose the boot-time plant that arms the CPUID read/write primitive, for an image you supply.
+
+The primitive is one or two words patched into CMS's resident image before CMS runs, and getting
+them there is a plant into the boot loader's own stage 4: a payload the stage-4 hand-off branches
+into, which stores the patch word over the handler cell and then resumes the boot. Two commands, and
+both write nothing and need no part.
+
+    python3 tools/cms-plant plan   --image cms.image --loader loader.bin --hook 0x052950
+    python3 tools/cms-plant blocks --image cms.image --loader loader.bin --hook 0x052950
+
+Every word comes from the image or the loader window you give it: the patch's cell and word from
+`cms-map --patches`, the address-building operations from `cms-asm`'s own templates, the stores from
+the operation the loader already uses, and the branches by field composition. `rom-banks --loader`
+writes the window.
+
+`plan` gives the words that must be in stage 4's copy when its hand-off executes. `blocks` gives
+the code that puts them there, and the two are not the same set of writes: stage 3 copies stage 4 out of
+flash on every boot, so a word a host writes into that copy is erased before the hook could fire.
+What a host writes is a ladder of blocks in the band ABOVE the copy, each storing two words and
+branching to the next, entered from the resume descriptor. The stages run their own code with one
+transfer apiece rewritten, and `plan`'s words are stored by the blocks that run between stage 3 and
+stage 4's entry.
+
+WHAT THIS DOES NOT DO. It does not write anything to a part and does not reset anything. The ladder
+takes effect on the next warm reset, which needs the reservation shrunk and the resume descriptor
+written first -- the warm-reset chapter's route -- and the whole plant is gone on the reboot after
+that. A block that lands wrong stops the part, and recovery is a power cut.
+
+THE HOOK IS AN ARGUMENT, NOT A SEARCH, AND THE REASON IS THAT IT DOES NOT RESOLVE. The cell is
+stage 4's final `ret`, the hand-off that transfers into CMS once both inflates have run. Six
+`wrsr sr58` sites in stage 4 are followed by a zero-word `ret` within 0x80, so "the `wrsr` and then
+the `ret`" picks six cells and not one. Rather than invent a rule and attest it on one build, this
+takes the address, checks that the loader window really holds a zero-word branch slot there inside
+stage 4, and prints the other candidates so a reader sees what it did not choose. The boot chapter
+publishes the address for the build it was measured on.
+"""
+import argparse
+import os
+import re
+import struct
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STAGE4_LO = 0x0521C8          # where bootchain decodes stage 4; its own `--list` prints this
+TRAMPOLINES = 0x057270        # from here up are the loader's return trampolines
+SAFE_LO = 0x057240            # the span between stage 4's last `ret` and the trampolines
+LEAF_BASE = 0x80860000
+
+
+def run(argv):
+    r = subprocess.run(argv, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("cms-plant: `%s` exited %d\n%s"
+                         % (" ".join(argv), r.returncode, (r.stderr or r.stdout).strip()[-400:]))
+    return r.stdout
+
+
+def patch_words(image, patch):
+    """(cell, stock, word) for one patch, from the published locator rather than a table here."""
+    out = run([sys.executable, os.path.join(HERE, "cms-map"), "--patches", image])
+    rows = {}
+    for m in re.finditer(r"^  (\w+)\s+cell 0x([0-9a-f]+)\s+0x([0-9a-f]+) -> 0x([0-9a-f]+)",
+                         out, re.M):
+        rows[m.group(1)] = tuple(int(g, 16) for g in m.groups()[1:])
+    if patch not in rows:
+        raise SystemExit("cms-plant: the locator derives no %s patch for this image. It found %s, "
+                         "and `cms-map --patches` says which structure is absent"
+                         % (patch, ", ".join(sorted(rows)) or "none"))
+    return rows[patch]
+
+
+def asm(image, text):
+    """The OPERATION word `cms-asm` emits for one line, from the image's own template.
+
+    An immediate form prints two columns and the operation is the SECOND: the first is the 32-bit
+    immediate the operation consumes out of the bundle's spare word. Taking column one here plants
+    the immediate twice and the operation nowhere.
+    """
+    r = subprocess.run([sys.executable, os.path.join(HERE, "cms-asm"), "--image", image, "asm"],
+                       input=text + "\n", capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("cms-plant: cms-asm refused `%s`:\n%s"
+                         % (text, (r.stderr or r.stdout).strip()[-300:]))
+    m = re.search(r"^([0-9a-f]{8}) ([0-9a-f]{8})", r.stdout, re.M)
+    if not m:
+        raise SystemExit("cms-plant: cms-asm printed no word for `%s`" % text)
+    return int(m.group(2), 16)
+
+
+def decoder():
+    """The published disassembler, loaded as a module so its decode is the authority here."""
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(HERE, "cms-dis")
+    loader = importlib.machinery.SourceFileLoader("cms_dis", path)
+    spec = importlib.util.spec_from_loader("cms_dis", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def stage_slots(loader_path, stage="4"):
+    """{address: [(slot, word)]} for every operation one stage decodes, from `bootchain` itself."""
+    out = run([sys.executable, os.path.join(HERE, "bootchain"), loader_path, "--stage", stage])
+    slots = {}
+    for m in re.finditer(r"^([0-9a-f]{6})  (\w+)\s+([0-9a-f]{8})\s", out, re.M):
+        slots.setdefault(int(m.group(1), 16), []).append((m.group(2), int(m.group(3), 16)))
+    return slots
+
+
+def stage4_slots(loader_path):
+    return stage_slots(loader_path, "4")
+
+
+def owning_stage(stages, addr):
+    """Which stage's decode covers `addr`, by the stage table's own first-address order."""
+    rows = sorted(((lo, name) for name, (lo, _e) in stages.items() if name != "loader"),
+                  reverse=True)
+    for lo, name in rows:
+        if addr >= lo:
+            return name
+    return None
+
+
+def check_store(image, word, value_reg, addr_reg):
+    """Confirm `word` renders as the store the plant needs, and count the sites that carry it.
+
+    THE STORE IS AN ARGUMENT FOR THE SAME REASON THE HOOK IS. Three words in a CMS 4.5.2 image
+    render as `st [%r36],%r59` -- 24433b93, 84473b93 and a4473b93 -- and the last two differ from
+    each other only in bits 29-31, which are the BUNDLE's commit field and type rather than
+    anything the operation owns. The plant writes single slots of bundles that already exist, so
+    the right three bits are the ones that position requires, and the commonest word in the image
+    is not it: 24433b93 occurs at three sites and a4473b93, which the landed plants used, at two.
+    Picking by frequency would plant the wrong header.
+
+    AND THE THIRD IS NOT THE SAME STORE. 24433b93 carries selector 12 where 84473b93 and a4473b93
+    carry 28, a field the operation owns: a trap discards a selector-28 store issued since the last
+    commit, where a selector-12 store reaches memory. The rendering the match keys on does not
+    carry the selector, so this reports each candidate's, and a reader who takes the frequent word
+    takes a different store and not a different bundle header.
+    """
+    cd = decoder()
+    # THE BOUNDS ARE THE BUILD'S OWN. `Image` left to its defaults decodes at CMS 4.4.0#3's, which
+    # covers a different region of a 4.5.2 image and finds a different set of operations -- the
+    # published command line does this lookup and so must anything using the decoder as a module.
+    bounds = cd.BUILD_BOUNDS.get(cd.identify_build(open(image, "rb").read()))
+    img = cd.Image(image, code_start=bounds[0], data_start=bounds[1]) if bounds \
+        else cd.Image(image)
+    want = "st [%%r%d],%%r%d" % (addr_reg, value_reg)
+    hits = []
+    for a in img.order:
+        for o in img.bundles[a].ops:
+            if o is None or o.op is None or o.slot != "LSU":
+                continue
+            txt = " ".join(img.fmt_op(o).split())
+            if txt.startswith(want + " ") or txt == want:
+                hits.append((a, o.word, o.rd))
+    if not hits:
+        raise SystemExit("cms-plant: no site in this image renders `%s`, so this build offers no "
+                         "store to plant for that operand pair" % want)
+    sel = {w: s for _a, w, s in hits}
+    words = sorted(sel)
+    spelled = " ".join("%08x(sel=%s)" % (w, sel[w]) for w in words)
+    if word not in words:
+        raise SystemExit("cms-plant: %#010x does not render as `%s` anywhere in this image. The "
+                         "words that do, with the selector each carries: %s -- words sharing a "
+                         "selector differ in bits 29-31, the bundle's own commit field and type, "
+                         "so among those the one to plant is the one the target bundle needs, and "
+                         "a word with another selector is another store"
+                         % (word, want, spelled))
+    return sum(1 for _a, w, _s in hits if w == word), spelled
+
+
+def check_inert(image, word):
+    """Confirm `word` renders as a nop, so block C's branch bundle issues nothing beside it."""
+    cd = decoder()
+    bounds = cd.BUILD_BOUNDS.get(cd.identify_build(open(image, "rb").read()))
+    img = cd.Image(image, code_start=bounds[0], data_start=bounds[1]) if bounds \
+        else cd.Image(image)
+    for a in img.order:
+        for o in img.bundles[a].ops:
+            if o is None or o.op is None or o.word != word:
+                continue
+            if " ".join(img.fmt_op(o).split()) == "nop":
+                return
+    raise SystemExit("cms-plant: %#010x does not render as a nop anywhere in this image, so it is "
+                     "not safe as block C's branch bundle's second word" % word)
+
+
+def branch(target):
+    """An unconditional direct branch word: type 4, condition 0, 23-bit target scaled by 8."""
+    if target % 8:
+        raise SystemExit("cms-plant: a branch target must be molecule-aligned; %#08x is not" % target)
+    t = target >> 3
+    if t >> 23:
+        raise SystemExit("cms-plant: %#08x is past a direct branch's reach" % target)
+    return (4 << 29) | t
+
+
+def filler(image, slot, op):
+    """The slot's filler word, from `cms-asm`'s own field encoder for the supplied image."""
+    out = run([sys.executable, os.path.join(HERE, "cms-asm"), "--image", image, "fields",
+               "--slot", slot, "--op", hex(op), "--rd", "0", "--ra", "0", "--rb", "0",
+               "--width", "0"])
+    m = re.search(r"^([0-9a-f]{8}) ([0-9a-f]{8})\s+; (\w+)", out, re.M)
+    if not m:
+        raise SystemExit("cms-plant: cms-asm printed no filler word for %s" % slot)
+    # The two columns are the same operation at the two WORD POSITIONS of a bundle, and which one a
+    # payload needs is decided by where the slot sits: ALU0 occupies w0 and ALU1 occupies w1.
+    return int(m.group(1 if slot == "ALU0" else 2), 16)
+
+
+def stage_table(loader_path):
+    """{name: (first decoded address, entry address)} from `bootchain --list` itself."""
+    out = run([sys.executable, os.path.join(HERE, "bootchain"), loader_path, "--list"])
+    rows = {}
+    for m in re.finditer(r"^(\S+)\s+0x([0-9a-f]+)\s+(0x[0-9a-f]+|in place)\s", out, re.M):
+        entry = m.group(3)
+        rows[m.group(1)] = (int(m.group(2), 16),
+                            None if entry == "in place" else int(entry, 16))
+    for want in ("trampoline", "2", "3", "4"):
+        if want not in rows:
+            raise SystemExit("cms-plant: `bootchain --list` names no stage %r for this window, so "
+                             "the ladder has no hand-back address to return to" % want)
+    return rows
+
+
+def stage4_extent(loader_path):
+    """[first decoded address, end of the copy) for stage 4, from `bootchain`'s own copy table."""
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(HERE, "bootchain")
+    ldr = importlib.machinery.SourceFileLoader("bootchain_mod", path)
+    spec = importlib.util.spec_from_loader("bootchain_mod", ldr)
+    mod = importlib.util.module_from_spec(spec)
+    ldr.exec_module(mod)
+    i = [n for n, _, _, _ in mod.STAGES].index("4")
+    return mod.extent(i)
+
+
+# THE BLOCK TEMPLATE, from a payload that booted. Seventeen bundles: up to two stores and a
+# hand-back branch. The offsets are not free -- an `addil` and a store in the same or adjacent
+# bundles do not see the written register, and the store slots below are three and two bundles
+# after the operations that set their operands. `+0x20` carries a sacrificial `addil %r39` whose
+# store never runs, which every landed payload of this shape carried.
+BLOCK_LEN = 0x88
+STORE_SLOTS = ((0x00, 0x08, 0x18), (0x28, 0x48, 0x58))
+SAC_OFF, TAIL_OFF, SAC_IMM = 0x20, 0x80, 0x11111111
+TAIL_W1 = 0x74800003          # the hand-back bundle's second word; bits 29-31 are the bundle's
+# Block C's branch bundle keeps its own second word, and what the trampoline pad holds there is not
+# this plant's. 0x74800003 and 0xf4800003 both render `ALU0 nop` and differ in bits 29-31, the
+# bundle's own commit field and type -- the same situation `--store` is in -- and this is the one a
+# landed plant wrote at that position. `--bracket-store`'s neighbors are checked; this is asserted
+# to be a nop by `check_inert` below rather than taken on trust.
+INERT_W1 = 0xf4800003
+# Which primitives carry a second patch. `cms-map --patches` derives the bracket for any 4.5.2 image.
+TWO_PATCH = ("write", "read")
+
+# A PATCH BLOCK IS NOT A STORE BLOCK, and the difference is measured rather than reasoned. A store
+# block runs between stage 3 and stage 4's entry, where nothing else is live; a patch block runs
+# inside a boot stage and hands back to that stage's entry. The pair and the offset that have
+# booted a part differ between the two positions -- `%r36`/`%r59` with the store at `+0x18` for the
+# first, `%r40`/`%r55` with the store at `+0x40` for the second -- and this emits both rather than
+# asserting that one pair is safe in both: a register this clobbers that the trampoline, stage 2 or
+# stage 3 reads is a hang on the next boot, and the question is not settled by reading the stages.
+PATCH_SLOTS = ((0x00, 0x08, 0x40),)
+STORE_TMPL = (STORE_SLOTS, "a36", "a59")
+PATCH_TMPL = (PATCH_SLOTS, "a40", "a55")
+
+
+def block(base, stores, nxt, words, f0, f1, store_word, tmpl=STORE_TMPL):
+    """[(address, w0, w1)] for one payload block: its stores, then a branch to `nxt`."""
+    slots, areg, vreg = tmpl
+    out = {o: (f0, f1) for o in range(0, BLOCK_LEN, 8)}
+    if len(stores) > len(slots):
+        raise SystemExit("cms-plant: a block carries %d stores; this template has %d slot(s)"
+                         % (len(stores), len(slots)))
+    for (addr, val), (oa, ov, ost) in zip(stores, slots):
+        out[oa] = (addr, words[areg])
+        out[ov] = (val, words[vreg])
+        out[ost] = (f0, store_word)
+    out[SAC_OFF] = (SAC_IMM, words["a39"])
+    out[TAIL_OFF] = (branch(nxt), TAIL_W1)
+    return [(base + o, out[o][0], out[o][1]) for o in sorted(out)]
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="cms-plant",
+        description="Compose the boot-time plant that arms the CPUID read/write primitive.")
+    ap.add_argument("command", choices=("plan", "blocks"),
+                    help="plan: the words the plant must leave in stage 4's copy. "
+                         "blocks: the payload blocks that put them there, and the ladder "
+                         "that delivers control to them")
+    ap.add_argument("--image", required=True, metavar="FILE", help="a CMS image")
+    ap.add_argument("--loader", required=True, metavar="FILE",
+                    help="the 64 KiB boot-ROM window, which `rom-banks --loader` writes")
+    ap.add_argument("--hook", required=True, metavar="ADDR",
+                    help="stage 4's final `ret`, the cell the plant redirects")
+    ap.add_argument("--patch", default="cmsread", choices=("cmsread", "write", "read"),
+                    help="which patch to install (default cmsread, the non-destructive reader)")
+    ap.add_argument("--stub-exit", default="0x2815d8", metavar="ADDR",
+                    help="the unpacker stub's own exit cell, which block A redirects")
+    ap.add_argument("--resume", default="0x125330", metavar="ADDR",
+                    help="CMS's cold entry, where block B hands back")
+    ap.add_argument("--store", default="0xa4473b93", metavar="WORD",
+                    help="the store operation to plant; checked against the image's own renderings")
+    ap.add_argument("--patch-store", default="0xa44737a3", metavar="WORD",
+                    help="the store a LADDER PATCH block uses, `st [%%r40],%%r55`; checked the same "
+                         "way. A patch block runs inside a live boot stage and uses a different "
+                         "operand pair from a store block (default: the pair that has booted)")
+    ap.add_argument("--bracket-store", default="0xa447246f", metavar="WORD",
+                    help="the store block C uses for the second patch, `st [%%r27],%%r36`; checked "
+                         "the same way. Only a plant that installs two patches reaches it")
+    ap.add_argument("--patch-sites", default="0x050090,0x050c08,0x0521b0", metavar="A,B,C",
+                    help="the three boot-chain sites blocks 1-3 patch, one per stage boundary; "
+                         "each is checked against the loader window (default: measured on 4.5.2)")
+    ap.add_argument("--cold-entry", default="0x050040", metavar="ADDR",
+                    help="the trampoline's cold path, where block 1 hands the boot back")
+    ap.add_argument("--band", default="0x057270", metavar="ADDR",
+                    help="block 1's base, which the resume descriptor points at")
+    ap.add_argument("--spacing", default="0x200", metavar="N",
+                    help="how far apart the payload blocks sit (default 0x200)")
+    a = ap.parse_args()
+
+    hook = int(a.hook, 0)
+    stub_exit = int(a.stub_exit, 0)
+    resume = int(a.resume, 0)
+    win = open(a.loader, "rb").read()
+    if len(win) != 0x10000:
+        raise SystemExit("cms-plant: the loader window is %d bytes; it is the 64 KiB at bytes "
+                         "0x70000-0x80000 of boot-ROM bank 0" % len(win))
+
+    # THE HOOK IS CHECKED, NOT TRUSTED, and the check goes through `bootchain` rather than through
+    # arithmetic of my own: a branch slot that is not a zero word is not the hand-off, and a plant
+    # over a live instruction stops the part.
+    slots = stage4_slots(a.loader)
+    here = dict(slots.get(hook, []))
+    zero_rets = sorted(addr for addr, ops in slots.items()
+                       if any(sl == "BRU" and w == 0 for sl, w in ops))
+    if here.get("BRU") != 0:
+        raise SystemExit("cms-plant: stage 4's branch slot at %#08x is %s, not a zero word, so it is "
+                         "not the hand-off on this window. The zero-word branch slots stage 4 does "
+                         "carry: %s -- and more than one fits `a wrsr sr58 and then a ret`, which "
+                         "is why this takes the address instead of searching for it"
+                         % (hook, ("%#010x" % here["BRU"]) if "BRU" in here else "not a branch",
+                            " ".join("%#08x" % z for z in zero_rets)))
+
+    cell, stock, word = patch_words(a.image, a.patch)
+    addil36 = "ALU0 addil %%r36,%%zero,0x%08x"
+    addil59 = "ALU0 addil %%r59,%%zero,0x%08x"
+    addil27 = "ALU0 addil %%r27,%%zero,0x%08x"
+    store = int(a.store, 0)
+    store_sites, store_alts = check_store(a.image, store, 59, 36)
+    f0 = filler(a.image, "ALU0", 0x14b)
+    f1 = filler(a.image, "ALU1", 0x14b)
+
+    # THE WRITE PATCH AND THE READ PATCH ARE TWO, NOT ONE. Each moves one operation in the CPUID
+    # handler, and the handler still gates that operation on the leaf range top -- so the writer
+    # also needs the top widened, which is `cms-map --patches`'s `bracket`. The reader needs no bracket:
+    # its patch is a branch that falls through the range check rather than a store that has to
+    # reach past it. Planting the primitive's own word and not the bracket leaves one that is
+    # live and reaches almost nothing, which is not what anything here has measured.
+    rows = [
+        (hook, branch(SAFE_LO + 0x28), "stage 4's hand-off becomes a jump into block A"),
+        (SAFE_LO + 0x28, stub_exit, "block A: the stub's own exit cell, as an immediate"),
+        (SAFE_LO + 0x2C, asm(a.image, addil36 % stub_exit), "  %r36 = that cell"),
+        (SAFE_LO + 0x30, SAFE_LO, "  block B's base, as an immediate"),
+        (SAFE_LO + 0x34, asm(a.image, addil59 % SAFE_LO), "  %r59 = block B"),
+        (SAFE_LO + 0x44, store, "  [%r36] = %r59: the stub will exit into block B"),
+        (SAFE_LO + 0x00, cell, "block B: the patch's cell, as an immediate"),
+        (SAFE_LO + 0x04, asm(a.image, addil36 % cell), "  %r36 = the cell"),
+        (SAFE_LO + 0x08, word, "  the patch's word, as an immediate"),
+        (SAFE_LO + 0x0C, asm(a.image, addil59 % word), "  %r59 = the word"),
+    ]
+    bracket = None
+    if a.patch in TWO_PATCH:
+        bcell, bstock, bword = patch_words(a.image, "bracket")
+        bstore = int(a.bracket_store, 0)
+        check_store(a.image, bstore, 36, 27)
+        bracket = (bcell, bstock, bword)
+        rows += [
+            (SAFE_LO + 0x10, bcell, "  the bracket's cell, as an immediate"),
+            (SAFE_LO + 0x14, asm(a.image, addil27 % bcell),
+             "  %r27 = the bracket's cell, which survives the branch to block C"),
+            (SAFE_LO + 0x1C, store, "  [%r36] = %r59: the primitive's own patch is installed"),
+            (SAFE_LO + 0x20, branch(SAFE_LO + 0x58), "  and control passes to block C"),
+            (SAFE_LO + 0x58, bword, "block C: the bracket's word, as an immediate"),
+            (SAFE_LO + 0x5C, asm(a.image, addil36 % bword), "  %r36 = that word"),
+            (SAFE_LO + 0x60, f0, "  spacing: a store does not see a register set two bundles back"),
+            (SAFE_LO + 0x64, f1, "  spacing"),
+            (SAFE_LO + 0x68, f0, "  spacing"),
+            (SAFE_LO + 0x6C, bstore, "  [%r27] = %r36: the bracket is installed"),
+            (SAFE_LO + 0x70, branch(resume), "  and the boot resumes at CMS's cold entry"),
+            (SAFE_LO + 0x74, check_inert(a.image, INERT_W1) or INERT_W1,
+             "  the branch bundle's own second word, made inert so nothing else issues with it"),
+        ]
+    else:
+        rows += [
+            (SAFE_LO + 0x1C, store, "  [%r36] = %r59: the patch is installed"),
+            (SAFE_LO + 0x20, branch(resume), "  and the boot resumes at CMS's cold entry"),
+        ]
+
+    print("# the %s patch for %s, hook %#08x" % (a.patch, os.path.basename(a.image), hook))
+    print("# cell %#08x holds %#010x and takes %#010x" % (cell, stock, word))
+    if bracket:
+        print("# bracket cell %#08x holds %#010x and takes %#010x" % bracket)
+    print("# the store %08x runs at %d site(s) here; these render the same text: %s"
+          % (store, store_sites, store_alts))
+    print("# -- words sharing a selector differ only in bits 29-31, which belong to the bundle")
+    print("# rather than to the operation; a word with another selector is another store")
+
+    if a.command == "plan":
+        print("# ADDRESS  WORD      what it is")
+        for addr, w, why in rows:
+            print("%#08x  %08x  %s" % (addr, w, why))
+        print("#")
+        # THE EXTENT IS REPORTED, NOT ASSUMED. A plant that installs one patch fits below the trampolines; a
+        # second patch's block C runs past them, and how far is worth printing because
+        # those bundles are writable only at the hook and the ladder's own block 1 sits there.
+        body = sorted(addr for addr, _w, _why in rows if addr != hook)
+        over = [addr for addr in body if addr >= TRAMPOLINES]
+        print("# %d words. The span %#08x-%#08x is between stage 4's last `ret` and the loader's"
+              % (len(rows), SAFE_LO, TRAMPOLINES - 1))
+        print("# return trampolines at %#08x and up." % TRAMPOLINES)
+        if over:
+            print("# %d of these words sit AT OR ABOVE the trampolines, %#08x-%#08x, which this plant"
+                  % (len(over), min(over), max(over)))
+            print("# overwrites and which are writable only at the hook. The ladder's block 1 is")
+            print("# written there too and has run by then -- `blocks` names the overlap.")
+        print("# The hook %#08x is in stage 4's own body and is stored last." % hook)
+        return 0
+
+    return blocks(a, slots, rows, hook, store)
+
+
+def blocks(a, slots, rows, hook, store):
+    """The payload blocks, and the ladder that delivers control to them.
+
+    NONE OF `plan`'S WORDS IS WRITTEN BY THE HOST. They land in stage 4's copy, which stage 3 makes
+    from flash on every boot, so a host write into them is erased before the hook could fire. What
+    the host writes is this: blocks of native code, in the band above that copy, each storing two
+    words and branching to the next. A warm reset with the resume descriptor pointing at the first
+    block runs the chain, and `plan`'s words are in place by the time stage 4 starts.
+    """
+    stages = stage_table(a.loader)
+    lo4, hi4 = stage4_extent(a.loader)
+    sites = [int(x, 0) for x in a.patch_sites.split(",")]
+    if len(sites) != 3:
+        raise SystemExit("cms-plant: --patch-sites takes three sites, one per stage boundary; "
+                         "got %d" % len(sites))
+    band, spacing, cold = int(a.band, 0), int(a.spacing, 0), int(a.cold_entry, 0)
+    if spacing < BLOCK_LEN:
+        raise SystemExit("cms-plant: --spacing %#x is under a block's %#x bytes, so blocks overlap"
+                         % (spacing, BLOCK_LEN))
+
+    # EVERY PATCH SITE IS CHECKED AND WHAT IT OVERWRITES IS PRINTED. A block replaces one bundle's
+    # transfer, so a site whose branch slot the window does not decode is not a site, and a site
+    # whose ALU operations the block would drop is one the reader should see before the boot.
+    site_in = []
+    for i, site in enumerate(sites):
+        st = owning_stage(stages, site)
+        if st is None:
+            raise SystemExit("cms-plant: block %d's site %#08x is below every stage this window "
+                             "carries" % (i + 1, site))
+        here = dict(stage_slots(a.loader, st).get(site, []))
+        if not here:
+            raise SystemExit("cms-plant: block %d's site %#08x is not a bundle stage %s decodes, "
+                             "so a store there lands mid-bundle" % (i + 1, site, st))
+        site_in.append((st, here))
+
+    f0 = filler(a.image, "ALU0", 0x14b)
+    f1 = filler(a.image, "ALU1", 0x14b)
+    words = {"a36": asm(a.image, "ALU0 addil %%r36,%%zero,0x%08x" % SAC_IMM),
+             "a59": asm(a.image, "ALU0 addil %%r59,%%zero,0x%08x" % SAC_IMM),
+             "a39": asm(a.image, "ALU0 addil %%r39,%%zero,0x%08x" % SAC_IMM),
+             "a40": asm(a.image, "ALU0 addil %%r40,%%zero,0x%08x" % SAC_IMM),
+             "a55": asm(a.image, "ALU0 addil %%r55,%%zero,0x%08x" % SAC_IMM)}
+    # The patch blocks' store is checked against the image exactly as `--store` is.
+    patch_store = int(a.patch_store, 0)
+    check_store(a.image, patch_store, 55, 40)
+
+    # THE HOOK WORD IS BLOCK 4'S OWN PATCH, and the rest of `plan`'s words are stores that run after
+    # it. Stage 4 does not start until the last of them has run, so the hook is never reached with
+    # the blocks it points at unwritten.
+    hook_row = [r for r in rows if r[0] == hook]
+    rest = [(addr, w) for addr, w, _why in rows if addr != hook]
+    if len(hook_row) != 1:
+        raise SystemExit("cms-plant: the manifest names the hook %#08x %d times" % (hook, len(hook_row)))
+
+    plan_blocks = [
+        ("block 1", [(sites[0], None)], "the trampoline"),
+        ("block 2", [(sites[1], None)], "stage 2"),
+        ("block 3", [(sites[2], None)], "stage 3"),
+    ]
+    # THE HOOK IS THE LAST WORD STORED, not a patch block of its own. It is inside stage 4's copy,
+    # so it can only be written after stage 3 has made that copy -- which every store block is --
+    # and writing it last means stage 4's hand-off is redirected only once block A, B and C are
+    # all in place.
+    work = rest + [(hook, hook_row[0][1])]
+    nwork = (len(work) + len(STORE_SLOTS) - 1) // len(STORE_SLOTS)
+    # Block 1's base is the descriptor's target and sits inside stage 4's copy, which has not been
+    # made when it runs. Every later block is entered after that copy, so the rest start at the
+    # first `--spacing` boundary above it.
+    above = hi4 + (-hi4) % spacing
+    bases = [band] + [above + i * spacing for i in range(len(plan_blocks) + nwork - 1)]
+
+    # PLACEMENT. Stage 3 copies stage 4 from flash over [lo4, hi4), so a block inside that range is
+    # erased by the copy. Block 1 runs BEFORE it and is spent by then, which is why the descriptor's
+    # own target may sit there; every later block is entered after the copy and must be above it.
+    for i, b in enumerate(bases):
+        if i and b < hi4:
+            raise SystemExit("cms-plant: block %d at %#08x is inside stage 4's copy [%#08x,%#08x), "
+                             "which erases it before it runs. Raise --band or --spacing"
+                             % (i + 1, b, lo4, hi4))
+        if not i and not lo4 <= b < hi4:
+            raise SystemExit("cms-plant: block 1 at %#08x is outside stage 4's copy [%#08x,%#08x); "
+                             "the measured entry is inside it" % (b, lo4, hi4))
+
+    # BLOCK 1 SITS ON PAD, NOT ON CODE. Its base is where the resume descriptor sends the loader, so
+    # it has to be inside stage 4's copy -- which also means it is inside stage 4's own body, and a
+    # block written over live operations is seventeen bundles of stage 4 destroyed. The measured
+    # entry is the loader's return-trampoline pad, where every bundle stage 4 decodes carries
+    # fillers or a zero-word `ret` and nothing else.
+    live = []
+    for off in range(0, BLOCK_LEN, 8):
+        for sl, w in slots.get(band + off, []):
+            if not (sl == "BRU" and w == 0):
+                live.append((band + off, sl, w))
+    if live:
+        raise SystemExit("cms-plant: block 1's span at %#08x would overwrite operations stage 4 "
+                         "executes: %s. The entry has to be pad -- bundles carrying only fillers "
+                         "and `ret` -- because the descriptor sends the loader there before the "
+                         "copy that erases it"
+                         % (band, "  ".join("%#08x %s %08x" % x for x in live)))
+    clash = sorted(addr for addr, _w, _why in rows if band <= addr < band + BLOCK_LEN)
+    for i, b in enumerate(bases[1:], 2):
+        hit = [addr for addr, _w, _why in rows if b <= addr < b + BLOCK_LEN]
+        if hit:
+            raise SystemExit("cms-plant: block %d at %#08x covers %s, which the plant must store "
+                             "and which this block would then be overwritten by. Raise --band "
+                             "or --spacing" % (i, b, " ".join("%#08x" % x for x in hit)))
+
+    # THE HAND-BACK IS THE BLOCK'S OWN EXIT, AND IT IS NOT THE NEXT BLOCK. A patch block rewrites
+    # the transfer at the END of a stage and then branches to the ENTRY of that same stage, so the
+    # stage runs its own code from the top and reaches the rewritten transfer itself; that transfer
+    # is what enters the next block. Branching straight to the next block instead skips the stage,
+    # and skipping stage 3 means stage 4 is never copied out of flash -- the store blocks then
+    # write `plan`'s words into a span that does not hold stage 4's copy and the hand to stage 4's
+    # entry executes whatever was there. An earlier revision of this file emitted exactly that:
+    # `hands` was computed, printed in the prose below, and dropped before the words were built, so
+    # every manifest it produced described the correct ladder and encoded a broken one, and the one
+    # plant written from it denied a part's boot. The EXIT and the STORED WORD are different
+    # addresses and are carried as separate fields from here down for that reason.
+    # BLOCK 1 HANDS BACK TO A COLD PATH, NOT TO AN ENTRY. The trampoline's entry is its decode
+    # base; 0x050040 is the cold path inside it that `--cold-entry` names, so the label differs
+    # from blocks 2 and 3, which do branch to their stage's own entry.
+    hands = [(cold, "cold path"), (stages["2"][1], "entry"), (stages["3"][1], "entry")]
+    out, i = [], 0
+    for (name, stores, whose), (hand, kind) in zip(plan_blocks, hands):
+        nxt = bases[i + 1]
+        out.append((name, bases[i], [(stores[0][0], branch(nxt))], hand, PATCH_TMPL,
+                    "patches %s at %#08x to enter the block at %#08x, then hands %s its own "
+                    "%s %#08x" % (whose, stores[0][0], nxt, whose, kind, hand)))
+        i += 1
+    for j in range(nwork):
+        chunk = work[j * len(STORE_SLOTS):(j + 1) * len(STORE_SLOTS)]
+        nxt = bases[i + 1] if j + 1 < nwork else stages["4"][1]
+        out.append(("store %d" % (j + 1), bases[i], chunk, nxt, STORE_TMPL,
+                    "stores %s%s" % (", ".join("%#08x" % c[0] for c in chunk),
+                                     "" if j + 1 < nwork else
+                                     "; then stage 4 runs from %#08x" % nxt)))
+        i += 1
+
+    print("#")
+    print("# THE LADDER. Each block stores and hands control on; the resume descriptor at")
+    print("# phys 0x3e900400 points at %#08x, which `poc/resume-plant --plant %#x` writes."
+          % (bases[0], bases[0]))
+    print("# stage 4's copy is [%#08x,%#08x), so only the first block may sit inside it."
+          % (lo4, hi4))
+    if clash:
+        print("# %s fall inside block 1's own span, which a later block overwrites. Block 1 has"
+              % " ".join("%#08x" % x for x in clash))
+        print("# run and been copied over by then, so the two uses of that span do not meet.")
+    print("# BLOCK     BASE      what it does")
+    for name, base, _st, _exit, _tmpl, why in out:
+        print("%-9s %#08x  %s" % (name, base, why))
+    print("#")
+    print("# WHAT EACH BLOCK PATCHES. A block stores one 32-bit word at a bundle's own address,")
+    print("# which is its BRU slot, so the bundle's other operations stay and only its transfer")
+    print("# is spent. These are the transfers:")
+    for i, (site, (st, here)) in enumerate(zip(sites, site_in)):
+        if "BRU" not in here:
+            raise SystemExit("cms-plant: block %d's site %#08x carries no BRU slot in stage %s, so "
+                             "a word stored at its address replaces an operation that is not a "
+                             "transfer. It decodes as %s"
+                             % (i + 1, site, st,
+                                "  ".join("%s %08x" % (sl, w) for sl, w in sorted(here.items()))))
+        kept = sorted((sl, w) for sl, w in here.items() if sl != "BRU")
+        print("# block %d  %#08x in stage %-11s BRU %08x%s"
+              % (i + 1, site, st, here["BRU"],
+                 ("   (kept: %s)" % "  ".join("%s %08x" % kv for kv in kept)) if kept else ""))
+    print("#")
+    print("# THE BLOCKS, %d bundles each. Write every line; ADDRESS is a CMS address and the two"
+          % (BLOCK_LEN // 8))
+    print("# words are the bundle, low word first, at phys = 0x3e900000 + ADDRESS under")
+    print("# `poc/tom-shrink --expose 0x0080 --hold`.")
+    print("# ADDRESS  W0        W1")
+    for name, base, st, exit_to, tmpl, _why in out:
+        print("# %s" % name)
+        sw = patch_store if tmpl is PATCH_TMPL else store
+        for addr, w0, w1 in block(base, st, exit_to, words, f0, f1, sw, tmpl):
+            print("%#08x  %08x  %08x" % (addr, w0, w1))
+    print("#")
+    print("# %d blocks, %d bundles, %d bytes. Nothing here is written: the reset that runs it is"
+          % (len(out), len(out) * (BLOCK_LEN // 8), len(out) * BLOCK_LEN))
+    print("# yours to issue, and a block that lands wrong stops the part.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

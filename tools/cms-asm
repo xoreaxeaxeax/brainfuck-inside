@@ -1,0 +1,3496 @@
+#!/usr/bin/env python3
+"""cms-asm -- assemble one CMS native VLIW operation, from text or from its fields.
+
+  echo 'ALU1 ori %r34,%zero,5' | python3 tools/cms-asm --image cms-4.4.0#3.image
+  python3 tools/cms-asm --image cms-4.4.0#3.image fields --slot ALU1 --op 0x13b --rd 34 \
+      --ra 63 --imm 5
+  python3 tools/cms-asm --image cms-4.4.0#3.image gate       # round-trip the whole image
+  python3 tools/cms-asm --image cms-4.4.0#3.image templates  # the template per slot
+
+IT DOES NOT PACK FIELDS ITSELF. The field-level encoder refuses an out-of-range field rather
+than masking it, and this file is the parser and the renderer around that encoder. The
+mnemonic-to-opcode map is not written down here either: it is discovered by rendering every
+operation the image holds, so a name the disassembler has can be typed here and a name it
+does not have cannot.
+
+BITS 29-31 ARE NEVER INVENTED. In the ALU and LSU slots those three bits are a property of the
+BUNDLE -- its commit field and its type -- and at every OTHER slot of the same bundle they are a
+live operation field instead; `gate` prints both counts. A rendered line carries neither
+reading, so they come from a TEMPLATE: a bundle the image already holds, whose other slots keep
+their own bytes and whose chosen slot has its operand fields replaced. No emitted bundle
+carries a header the part has never executed. In the BRU slot they are the branch type, and
+they come from the text's own candidate set.
+
+IT REFUSES RATHER THAN GUESSING. Four classes of rendering do not determine a word, and each
+refusal names its class and ends with the field-mode command that resolves it. `gate` runs the
+whole image through the round trip and reports how many came back bit-identical and how many
+fell in each class; a rendering that assembled to a DIFFERENT word would fail it outright.
+
+Python 3.8+, standard library only. No hardware and no network: the image you supply is the
+whole input.
+
+GENERATED FILE. It is derived from the working copies of the disassembler and the assembler by
+a generator, and a hand edit here is lost the next time that runs. Change the working copy.
+"""
+import json
+import os
+import re
+import struct
+import sys
+from collections import defaultdict
+
+ALU1_SEL_NON_MEMBER = frozenset((0x1C8,))
+
+
+CODE_START = 0x8E000
+DATA_START = 0x1823F0
+
+KNOWN_BUILDS = {
+    "9c71d970c916fbc3279e173ec46f56e801dedc9815ddb72520202c12cb66c39c": "4.4.03",
+    "903f63f8182dcb5d0885114a78420699034e3c74c7064549e5a404b675366a16": "4.4.1",
+    "b2cbe3330bb941a2133645677392542f0701cc283bb20f939a8b931a596e39bb": "4.3.4",
+    "b99f03b7d53c829455b9525426c867a402d8891f35a7a21443e74e8b155d8958": "4.2.6",
+    "ccbae93689d217d90855becdc3ebacb199436a1f45b228b7b1021c38f5bdee91": "4.1.7",
+    "887eadf879d090b0396a5d97d36d97dd3f54d99a2c2110fd7ebd85534582b91f": "4.5.2",   # unpack452 cell814=0
+    "f4ab04463e4b419eead23a480c0e110b13bf911f098d960f5f8ef622a1994734": "4.5.2-cell814=1",
+    "1040e9d284b666888e9f05922b8b98e516cde5c9f76509c06b8b547eea2e1dfc": "4.5.2-stub",  # unpack452's packed payload at 0x280000
+}
+BUILD_BOUNDS = {"4.4.03": (0x8E000, 0x1823F0), "4.4.1": (0x8E000, 0x182830), "4.3.4": (0x7D000, 0x1833F0),
+                "4.2.6": (0x8E000, 0x174F70), "4.1.7": (0x8E000, 0x1776F0), "4.5.2": (0x8E000, 0x189C00),
+                "4.5.2-stub": (0x280000, 0x2815D0),
+                "4.5.2-cell814=1": (0x8E000, 0x189C00)}
+
+
+def identify_build(data):
+    """The CMS build of an image's bytes, from KNOWN_BUILDS, or "unknown"."""
+    import hashlib
+    return KNOWN_BUILDS.get(hashlib.sha256(data).hexdigest(), "unknown")
+
+ALU_FILLER_OP = 0x14B
+LSU_FILLER_OP = 0x03B
+ALU_FILLER_OP_2 = 0x148
+
+LSU_FILLER_OP_2 = 0x02C
+
+
+def _nop_fix(which):
+    """Is the filler-recognition fix for this slot enabled? Default YES.
+
+        TMDIS_LEGACY_ALU_NOP=1      restore the pre-fix ALU behavior
+        TMDIS_LEGACY_LSU_NOP=1      restore the pre-fix LSU behavior
+        TMDIS_ALU_FILLER_2_FIX=0        the same thing, for commands written while it was opt-in
+        TMDIS_LSU_FILLER_2_FIX=0        likewise
+
+    Honoring the old `=0` spelling matters: a saved command carrying it was asking for the old
+    behavior, and silently giving it the new behavior is how a stale command stops meaning what it
+    says. `=1` on the old spelling is a no-op now rather than an error, which is what it should be.
+    """
+    if os.environ.get("TMDIS_LEGACY_%s_NOP" % which) == "1":
+        return False
+    if (os.environ.get("TMDIS_%s_FILLER_2_FIX" % which) == "0"
+            or os.environ.get("TMDIS_%s_NOP2_FIX" % which) == "0"):
+        return False
+    return True
+
+
+ALU_FILLER_2_FIX = _nop_fix("ALU")
+LSU_FILLER_2_FIX = _nop_fix("LSU")
+
+
+IMM32_MASK, IMM32_VALUE = 0x183, 0x183
+
+# Width field (word bits 0..1). Suffix "" for the 32-bit default; w=0 keeps an explicit
+# spelling rather than being silently dropped, because its byte count is undetermined. The
+# field truncates the destination write and preserves the bytes it does not cover: at w=1 the
+# low byte, at w=2 the low two, at w=3 all four. At w=0 all 32 bits of a 32-bit register are
+# written, which a wider write and an exactly-as-wide one both do, so `.w0` is not `.64` on
+# that evidence -- even though this program's own string pool holds `.8`, `.16`, `.32` and
+# `.64` and the other three are pinned.
+
+WIDTH_SUFFIX = {0: ".w0", 1: ".b", 2: ".h", 3: ""}
+
+
+def is_imm_form(op, slot=None):
+    """True if an **ALU** opcode uses the immediate operand form.
+
+      * 0x050 (ld) and 0x044 (st) -- register-form, rb IS the address register --
+        have that register defined in the previous 6 bundles at 78.1% / 79.2%,
+        against shuffle nulls of ~23%: a 3.4x separation.
+      * 0x053, 0x047 and 0x043 sit at 9.4% / 8.6% / 20.1% against their OWN nulls of
+        12.2% / 10.7% / 19.2% -- at or BELOW chance. Their `imm8>>2` has no
+        relationship to the surrounding code, because it is not a register.
+      * Corroborated without the def-use relation: 0x050/0x044 read width 3 (the
+        32-bit default) at 76%/81%, while 0x053/0x047 are roughly FLAT across 0-3,
+        which a real access width cannot be.
+    """
+    if slot == "LSU":
+        raise ValueError(
+            "is_imm_form() called on an LSU op (0x%03x). Read the selector from ra on "
+            "loads / rd on stores. For the address: on a REGISTER-form LSU op (low 2 bits "
+            "not 3) it is rb. On an IMMEDIATE-form one -- 0x053, 0x047, 0x043, 0x08b, "
+            "0x08f, 0x093 -- there is NO address register: the low 8 bits are an 8-bit "
+            "immediate selecting a static slot in the selector's space." % op)
+    return (op & 3) == 3
+
+
+REGNAMES = ["%%r%d" % i for i in range(64)]
+REGNAMES[47] = "%sp"            # ABI convention here, not a vendor mnemonic
+REGNAMES[62] = "%sink"          # vendor
+REGNAMES[63] = "%zero"          # vendor
+SR_BANK = {0x060: (0, "rd"), 0x068: (0, "wr"),
+           0x0E0: (1, "rd"), 0x0E8: (1, "wr"),
+           0x160: (2, "rd"), 0x168: (2, "wr"),
+           0x1E0: (3, "rd"), 0x1E8: (3, "wr")}
+
+BR_COND = ["o", "no", "b", "nb", "eq", "ne", "be", "nbe",
+           "s", "ns", "pe", "po", "lt.s", "ge.s", "le.s", "gt.s"]
+
+
+def bits(x, i, n):
+    return (x >> i) & ((1 << n) - 1)
+
+
+HEADER_CARRIER = {0: "ALU0", 1: "LSU", 2: "ALU0", 3: "ALU0"}
+
+
+def carries_bundle_header(bundle, op):
+    """True if this op's bits 29-31 are the bundle header, not an operation field."""
+    return HEADER_CARRIER.get(bundle.type) == op.slot
+
+
+def sign_extend(x, n):
+    return x - (1 << n) if x & (1 << (n - 1)) else x
+
+
+# ---------- the field table ----------
+# ONE TABLE OF RECORD for the operation word's layout, read by `Op.__init__` going one way and by
+# `encode()` going the other. Both DIRECTIONS READ IT rather than being checked against each other
+# for drift: a decoder and an encoder that agree because they share a table cannot disagree, while
+# two that are compared can disagree for a whole run before the comparison is made.
+#
+# Each row is (name, lo, width, scale): the field occupies `width` bits at bit `lo`, and `scale`
+# is the left shift applied after extraction -- a direct BRU's target is a bundle index, 23 bits
+# standing for a 26-bit byte address.
+#
+# rb, imm8 and width OVERLAP, all three living in bits 0-7, and which is real is fixed by the
+# opcode's low two bits (`is_imm_form`). Decoding takes all three and lets fmt_op pick; encoding
+# cannot, so `encode()` takes one operand form and refuses both.
+FIELD_TYPE = ("type", 29, 3, 0)
+FIELDS_ALU = (("op", 20, 9, 0), ("rd", 14, 6, 0), ("ra", 8, 6, 0),
+              ("rb", 2, 6, 0), ("imm8", 0, 8, 0), ("width", 0, 2, 0))
+FIELDS_BRU = (("cond", 25, 4, 0), ("b24", 24, 1, 0), ("ind", 23, 1, 0))
+FIELDS_BRU_DIRECT = (("target", 0, 23, 3),)
+FIELDS_BRU_INDIRECT = (("b7_22", 7, 16, 0), ("ra", 1, 6, 0), ("b0", 0, 1, 0))
+
+
+def _read(word, rows):
+    return [(nm, ((word >> lo) & ((1 << n) - 1)) << sc) for nm, lo, n, sc in rows]
+
+
+def encode(slot, type, op=None, rd=None, ra=None, rb=None, imm8=None, width=None,
+           cond=None, b24=None, ind=None, target=None, b7_22=None, b0=None,
+           _rows=None):
+    """Build one operation word from its fields, the inverse of `Op.__init__` over the same table.
+
+    REFUSES AN OUT-OF-RANGE FIELD RATHER THAN MASKING IT, and that is not a nicety. A builder that
+    masks turns `alu(0x140, 64, 34, 25)` into `14002267`, which decodes as `rd=0` -- a guest
+    selector space on an LSU op and the unused-field encoding on `wrsr`, per this file's own
+    comments at LSU_FILLER_OP_2 and fmt_op. So a field one past its width reads as a different
+    operation rather than as an error, and refusing is the only answer that cannot be mistaken for
+    a result.
+    """
+    vals = dict(type=type, op=op, rd=rd, ra=ra, rb=rb, imm8=imm8, width=width,
+                cond=cond, b24=b24, ind=ind, target=target, b7_22=b7_22, b0=b0)
+    if _rows is None:
+        if slot == "BRU":
+            _rows = (FIELD_TYPE,) + FIELDS_BRU + (
+                FIELDS_BRU_INDIRECT if ind else FIELDS_BRU_DIRECT)
+        elif imm8 is not None:
+            if rb is not None or width is not None:
+                raise ValueError("imm8 and rb/width are the same bits -- pass one operand form")
+            _rows = (FIELD_TYPE,) + tuple(r for r in FIELDS_ALU if r[0] != "rb" and r[0] != "width")
+        else:
+            _rows = (FIELD_TYPE,) + tuple(r for r in FIELDS_ALU if r[0] != "imm8")
+    w = 0
+    for nm, lo, n, sc in _rows:
+        v = vals[nm]
+        if v is None:
+            if nm == "width":
+                v = 0                    # the register form's low 2 bits default to 0
+            else:
+                raise ValueError("%s is required for a %s word and was not given" % (nm, slot))
+        if sc:
+            if v & ((1 << sc) - 1):
+                raise ValueError("%s=%#x is not a multiple of %d" % (nm, v, 1 << sc))
+            v >>= sc
+        if not 0 <= v < (1 << n):
+            raise ValueError("%s=%r overflows %d bits -- refusing to mask it" % (nm, vals[nm], n))
+        w |= v << lo
+    return w
+
+
+class Op:
+    """One decoded operation slot."""
+    __slots__ = ("addr", "slot", "word", "type", "op", "rd", "ra", "rb",
+                 "imm8", "imm32", "cond", "ind", "b24", "b7_22", "b0", "target",
+                 "width")
+
+    def __init__(self, addr, slot, word):
+        self.addr, self.slot, self.word = addr, slot, word
+        self.imm32 = self.target = None
+        self.width = None
+        # EVERY FIELD POSITION COMES FROM THE TABLE ABOVE. Decoding and encoding read the one
+        # table, so the two directions cannot drift; the explicit `bits(word, 14, 6)` calls
+        # this replaced were a second copy of those positions. The encoding direction is named
+        # here as a direction and not as a symbol, because a copy of this decoder on its own
+        # may not carry the encoder.
+
+        self.type = (word >> 29) & 7
+        if slot == "BRU":
+            for nm, v in _read(word, FIELDS_BRU):
+                setattr(self, nm, v)
+            self.op = self.rd = self.ra = self.rb = self.imm8 = None
+            if self.ind:
+                for nm, v in _read(word, FIELDS_BRU_INDIRECT):
+                    setattr(self, nm, v)
+            else:
+                self.b7_22 = self.b0 = None
+                for nm, v in _read(word, FIELDS_BRU_DIRECT):
+                    setattr(self, nm, v)
+        else:
+            for nm, v in _read(word, FIELDS_ALU):
+                setattr(self, nm, v)
+            self.cond = self.ind = self.b24 = self.b7_22 = self.b0 = None
+
+    @property
+    def is_nop(self):
+        if self.slot == "LSU":
+            if self.op == LSU_FILLER_OP:
+                return True
+            # The second LSU filler encoding, gated on the operand tuple like the ALU one. See
+            # LSU_FILLER_OP_2 above: its rd=0 reads as a GUEST selector space, so leaving it visible
+            # fabricates accesses rather than merely inflating a count.
+            return (LSU_FILLER_2_FIX and self.op == LSU_FILLER_OP_2
+                    and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+        if self.slot not in ("ALU0", "ALU1"):
+            return False
+        if self.op == ALU_FILLER_OP:
+            return True
+        # The second filler encoding. Gated on the OPERAND TUPLE, because 0x148 also has 214
+        # live-operand sites in 4.4.03 that are real operations -- see ALU_FILLER_OP_2 above.
+        return (ALU_FILLER_2_FIX and self.op == ALU_FILLER_OP_2
+                and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+
+    def __repr__(self):
+        return "<%s %08x @%06x>" % (self.slot, self.word, self.addr)
+
+
+class Bundle:
+    __slots__ = ("addr", "size", "type", "commit", "ops", "imm32", "commit2")
+
+    def __init__(self, addr, size, btype, commit):
+        self.addr, self.size, self.type, self.commit = addr, size, btype, commit
+        self.ops = []
+        self.imm32 = None
+        self.commit2 = False
+
+    def slot(self, name):
+        for o in self.ops:
+            if o.slot == name:
+                return o
+        return None
+
+
+class Image:
+    """A decoded CMS image.
+
+    Note that addresses here are also FILE OFFSETS -- the extracted image is padded so
+    that offset equals runtime address -- which is why `data_start` merely bounds the
+    decode rather than relocating anything. When `data_start` is unknown the decode runs
+    to end of file, which means data gets decoded as instructions: that inflates
+    instruction and constant counts, so a LOW count measured that way is still a valid
+    upper bound while a high one proves nothing.
+    """
+
+    cache_tag = None
+
+    def __init__(self, path, code_start=None, data_start=None):
+        self.path = path
+        self.data = open(path, "rb").read()
+        self.build = identify_build(self.data)
+        # A DEFAULTED BOUND IS THE IDENTIFIED BUILD'S OWN, and 4.4.03's only where no build is
+        # identified. The module globals used to serve both roles, so `Image(path)` on a 4.5.2
+        # file decoded 0x8e000-0x1823f0 and left 30,736 bytes -- 3,332 bundles -- outside the
+        # decode while naming the build correctly on stderr. The banner said so, which is no
+        # protection for a caller that filters stderr: a pair census read 375 where the same
+        # census over the build's own bounds reads 379. Nothing pinned on 4.4.03 moves, because
+        # BUILD_BOUNDS["4.4.03"] is (CODE_START, DATA_START) by construction.
+        own = BUILD_BOUNDS.get(self.build)
+        self.code_start = (own[0] if own else CODE_START) if code_start is None else code_start
+        self.data_start = (own[1] if own else DATA_START) if data_start is None else data_start
+        self._announce_build(code_start is None, data_start is None, own is not None)
+        self.decoded_past_code = self.data_start > len(self.data)
+        self.bundles = {}          # addr -> Bundle
+        self.order = []            # sorted addrs
+        self._decode()
+        self._index()
+
+    def _announce_build(self, code_defaulted, data_defaulted, identified):
+        """Say which build this is, on stderr, every load -- a wrong-build decode returns
+        plausible output, so silence is the failure mode.
+
+        The two bounds are reported separately. A caller that overrides one and not the other used
+        to print "4.4.03 DEFAULT bounds" over a value it had passed in, which put a false statement
+        about the decode into every evidence file that captured the banner. A defaulted bound now
+        names whose bounds it is: the identified build's, or 4.4.03's where no build is
+        identified."""
+        import sys
+        whose = "this build's" if identified else "the 4.4.03"
+        if code_defaulted and data_defaulted:
+            which = ", %s own bounds" % whose if identified else ", 4.4.03 DEFAULT bounds"
+        elif code_defaulted:
+            which = ", code_start is %s default" % whose
+        elif data_defaulted:
+            which = ", data_start is %s default" % whose
+        else:
+            which = ""
+        msg = "cms-asm: CMS %s image %s (code_start %#x, data_start %#x%s)" % (
+            self.build, os.path.basename(self.path), self.code_start, self.data_start, which)
+        want = BUILD_BOUNDS.get(self.build)
+        if self.build == "unknown":
+            msg += " -- build UNKNOWN (not in KNOWN_BUILDS): name the build in any claim"
+        elif want and (self.code_start, self.data_start) != want:
+            msg += (" -- WARNING: %s's own bounds are code_start %#x, data_start %#x; this decode "
+                    "covers a different region" % (self.build, want[0], want[1]))
+        print(msg, file=sys.stderr)
+
+    # ---------- decode ----------
+    def w(self, a):
+        return struct.unpack_from("<I", self.data, a)[0]
+
+    def _decode(self):
+        self.padding = []
+        a = self.code_start
+        end = min(self.data_start, len(self.data))
+        while a + 8 <= end:
+            w0, w1 = self.w(a), self.w(a + 4)
+            if w0 == 0 and w1 == 0:
+                self.padding.append(a)
+                a += 8
+                continue
+            btype = bits(w1, 29, 2)
+            commit = bits(w1, 31, 1)
+            if btype == 0:
+                if a + 16 > end:
+                    break
+                w2, w3 = self.w(a + 8), self.w(a + 12)
+                b = Bundle(a, 16, 0, commit)
+                b.ops.append(Op(a, "LSU", w3))
+                b.ops.append(Op(a, "ALU1", w2))
+                b.ops.append(Op(a, "ALU0", w1))
+                if commit:
+                    b.ops.append(Op(a, "BRU", w0))
+                else:
+                    b.imm32 = w0
+                b.commit2 = bool(bits(w3, 31, 1))
+                size = 16
+            elif btype == 1:
+                b = Bundle(a, 8, 1, commit)
+                b.ops.append(Op(a, "LSU", w1))
+                b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            elif btype == 2:
+                b = Bundle(a, 8, 2, commit)
+                alu0 = Op(a, "ALU0", w1)
+                b.ops.append(alu0)
+                if (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    b.imm32 = w0
+                    alu0.imm32 = w0
+                else:
+                    b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            else:
+                b = Bundle(a, 8, 3, commit)
+                b.ops.append(Op(a, "ALU0", w1))
+                b.ops.append(Op(a, "BRU", w0))
+                size = 8
+            # For the 128-bit form the ALU0 slot's imm32 is the low word.
+            if btype == 0 and b.imm32 is not None:
+                alu0 = b.slot("ALU0")
+                if alu0 and (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    alu0.imm32 = b.imm32
+            self.bundles[a] = b
+            self.order.append(a)
+            a += size
+
+    # ---------- indexes ----------
+    def _index(self):
+        self.xrefs = defaultdict(list)      # target addr -> [source addr]
+        self.const_refs = defaultdict(list)  # imm32 value -> [addr]
+        self.branches = []                  # (addr, Op)
+        self.calls = defaultdict(list)      # target -> [source]  (branch-with-link)
+        for a in self.order:
+            b = self.bundles[a]
+            if b.imm32 is not None:
+                self.const_refs[b.imm32].append(a)
+            for o in b.ops:
+                if o.slot == "BRU":
+                    self.branches.append((a, o))
+                    if o.target is not None:
+                        self.xrefs[o.target].append(a)
+                        if o.type == 4 and (o.cond & 1):
+                            self.calls[o.target].append(a)
+
+    # ---------- basic blocks ----------
+    def basic_blocks(self):
+        """Leaders: branch targets, and bundles following a branch."""
+        leaders = set([self.code_start])
+        for t in self.xrefs:
+            if t in self.bundles:
+                leaders.add(t)
+        for i, a in enumerate(self.order):
+            b = self.bundles[a]
+            if any(o.slot == "BRU" for o in b.ops) and i + 1 < len(self.order):
+                leaders.add(self.order[i + 1])
+        blocks = []
+        cur = None
+        for a in self.order:
+            if a in leaders:
+                if cur:
+                    blocks.append(cur)
+                cur = [a, a]
+            elif cur:
+                cur[1] = a
+        if cur:
+            blocks.append(cur)
+        return blocks
+
+    # ---------- formatting ----------
+    def fmt_op(self, o, syms=None):
+        if o.slot == "BRU":
+            if o.type == 4:
+                # Bit 0 is the link bit and no bit above it gates this type, so the name states
+                # that bit and `.cN` states a field the name does not determine.
+                nm = "call" if (o.cond & 1) else "br"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+            elif o.type == 5:
+                nm = "br." + BR_COND[o.cond]
+            elif o.type in (1, 3) and not o.ind:
+                return "ret." + BR_COND[o.cond] + (".b24" if o.b24 else "")
+            elif o.type == 0:
+                nm = "call.lr" if (o.cond & 1) else "ret"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+                return nm + (".b24" if o.b24 else "")
+            elif o.type in (6, 7):
+                nm = "br.%d.%s" % (o.type, BR_COND[o.cond])
+            else:
+                nm = "br.%d" % o.type
+            if o.b24:
+                nm += ".b24"
+            if o.ind:
+                if o.b7_22 == 0:
+                    reg = "%%lr%d" % (o.ra - 58) if 58 <= o.ra <= 63 else REGNAMES[o.ra]
+                    s = "%-10s %s" % ("ret" if nm == "br" else nm, reg)
+                else:
+                    _fb = form_b_target(o, self._modules()) if self._modules() else None
+                    if _fb is not None and _fb[1] is not None:
+                        _t = "0x%06x" % _fb[1]
+                        if syms and _fb[1] in syms:
+                            _t = "%s (0x%06x)" % (syms[_fb[1]], _fb[1])
+                        s = "%-10s %s   ; module %d, relative" % (nm + ".m", _t, _fb[0])
+                    else:
+                        s = "%-10s module=%d,slot=%d" % (
+                            nm + ".m", bits(o.word, 0, 23) >> 10, bits(o.word, 0, 23) & 0x3ff)
+                if o.b0:
+                    s += ",b0"
+                return s
+            tgt = "0x%06x" % o.target
+            if syms and o.target in syms:
+                tgt = "%s (0x%06x)" % (syms[o.target], o.target)
+            return "%-10s %s" % (nm, tgt)
+        if o.is_nop:
+            return "nop" + (".lsu" if o.slot == "LSU" else "")
+        name = opname(o.op, o.slot)
+        if (o.op & ~0x3) == 0x008 and o.slot in ("ALU0", "ALU1"):
+            return "%-10s %s,%s,%s,+%d" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                           REGNAMES[o.rb], 4 * (o.op & 3) + o.width)
+        _alt = OPNAMES_ALT.get((o.op, o.slot))
+        if _alt is not None and o.imm32 is None and getattr(o, _alt[0], None) == _alt[1]:
+            return "%-10s %s,%s,%s" % (_alt[2] + WIDTH_SUFFIX[o.width], REGNAMES[o.rd],
+                                       REGNAMES[o.ra], REGNAMES[o.rb])
+        if o.op in SR_BANK and o.imm32 is None and not (o.op in (0x1E0, 0x1E8) and o.type != 2):
+            bank, d = SR_BANK[o.op]
+            sfx = "" if bank == 0 else str(bank)
+            if d == "rd":
+                return "%-10s %s,sr%d" % ("rdsr" + sfx, REGNAMES[o.rd], o.ra)
+            if o.rd:
+                return "%-10s sr%d,%s,rd=%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb],
+                                                REGNAMES[o.rd])
+            return "%-10s sr%d,%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb])
+        if o.imm32 is not None:
+            return "%-10s %s,%s,0x%08x" % (name, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], o.imm32)
+        w = WIDTH_SUFFIX[o.width]
+        if o.slot == "LSU":
+            q = ""                      # the selector note is in the legend, not on the operand
+            if (o.op & 3) == 3:
+                imm = (o.rb << 2) | o.width
+                if o.op & 4:
+                    return "%-10s [sel%d:%d],%s%s" % (name, o.rd, imm,
+                                                      REGNAMES[o.ra], q)
+                return "%-10s %s,[sel%d:%d]%s" % (name, REGNAMES[o.rd], o.ra, imm, q)
+            if o.op & 4:
+                return "%-10s [%s],%s  ; sel=%d%s" % (name + w, REGNAMES[o.rb],
+                                                      REGNAMES[o.ra], o.rd, q)
+            return "%-10s %s,[%s]  ; sel=%d%s" % (name + w, REGNAMES[o.rd],
+                                                  REGNAMES[o.rb], o.ra, q)
+        if is_imm_form(o.op):
+            if (o.op & IMM32_MASK) == IMM32_VALUE:
+                if (o.slot == 'ALU1' and 0x180 <= o.op < 0x200 and o.type == 0
+                        and o.op not in ALU1_SEL_NON_MEMBER):
+                    return "%-10s %s,%s,%d" % (
+                        select_mnemonic(o.op, o.slot), REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+                return "%-10s %s,%s,<imm32 unavailable in %s>" % (
+                    name, REGNAMES[o.rd], REGNAMES[o.ra], o.slot)
+            if o.op in IMM8_ZERO_EXTEND:
+                return "%-10s %s,%s,0x%02x" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                               o.imm8)
+            return "%-10s %s,%s,%d%s" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                         sign_extend(o.imm8, 8),
+                                         "")                        # the extension note is in the legend
+        if (o.slot == 'ALU1' and o.op is not None and 0x180 <= o.op < 0x200
+                and (o.op & 3) == 0
+                and o.op not in ALU1_SEL_NON_MEMBER):
+            if o.type == 0:
+                return "%-10s %s,%s,%s" % (select_mnemonic(o.op, o.slot) + w, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], REGNAMES[o.rb])
+            name = format(o.op, "09b")
+        if (o.op & 3) in (1, 2):
+            return "%-10s %s,%s,{lo8=0x%02x}" % (name, REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+        return "%-10s %s,%s,%s" % (name + w, REGNAMES[o.rd], REGNAMES[o.ra],
+                                   REGNAMES[o.rb])
+
+    def listing(self, lo, hi, syms=None, words=None):
+        """Render the operations in [lo, hi), one per line.
+
+        `words` defaults to `LISTING_WORDS` and drops the raw 32-bit word column when false, which
+        is the form the published chapters paste. The address column stays either way: it is the
+        key every line is looked up by.
+        """
+        wd = LISTING_WORDS if words is None else words
+        out = []
+        for a in self.order:
+            if a < lo:
+                continue
+            if a >= hi:
+                break
+            b = self.bundles[a]
+            if syms and a in syms:
+                out.append("\n%s:" % syms[a])
+            elif a in self.xrefs:
+                xr = self.xrefs[a]
+                out.append("\n  loc_%06x:   ; xrefs: %s%s" % (
+                    a, " ".join("%06x" % s for s in xr[:6]),
+                    (" (+%d more; %d total)" % (len(xr) - 6, len(xr))) if len(xr) > 6 else ""))
+            for o in b.ops:
+                if o.is_nop:
+                    continue
+                txt = self.fmt_op(o, syms)
+                out.append("%06x  %-5s %08x  %s" % (a, o.slot, o.word, txt) if wd
+                           else "%06x  %-5s %s" % (a, o.slot, txt))
+            if b.imm32 is not None and not any(o.imm32 for o in b.ops):
+                out.append("%06x  imm            0x%08x" % (a, b.imm32) if wd
+                           else "%06x  imm  0x%08x" % (a, b.imm32))
+        return "\n".join(out)
+
+    def _modules(self):
+        """The module table for THIS build, or None where none is known.
+
+        Cached: `fmt_op` is called once per rendered site and the table is a file read.
+        `MODULE_TABLE` is 4.4.03's address and `module_table` refuses to default for any
+        other build, so a 4.5.2 listing falls back to the corrected raw fields rather
+        than resolving against another build's module positions.
+        """
+        if not hasattr(self, "_mod_cache"):
+            try:
+                self._mod_cache = module_table(self) or None
+            except Exception:                      # noqa: BLE001 -- no table is a valid answer
+                self._mod_cache = None
+        return self._mod_cache
+
+    # ---------- data helpers ----------
+    def cstr(self, a, maxlen=200):
+        if not (0 <= a < len(self.data)):
+            return None
+        e = self.data.find(b"\0", a)
+        if e < 0 or e - a > maxlen:
+            return None
+        s = self.data[a:e]
+        try:
+            s = s.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        # debug strings routinely end in \n, and some embed \t
+        return s if s and all(32 <= ord(c) < 127 or c in "\n\t\r" for c in s) else None
+
+    def find_u32(self, value):
+        pat = struct.pack("<I", value)
+        return [m.start() for m in re.finditer(re.escape(pat), self.data)]
+
+
+# Mnemonics, embedded. The opcode space is slot-dependent -- 0x050 is `ld` in the LSU
+# and an address computation in ALU1 -- so a name is only valid for the slot it was
+# established in. OPNAMES is the slot-independent fallback, and it carries an opcode
+# only where every slot that uses it agrees: a name leaked into a slot it was never
+# established for asserts semantics nothing here supports.
+OPNAMES_SLOT = {
+    (0x008, 'ALU0'): 'addk', (0x008, 'ALU1'): 'addk', (0x008, 'LSU'): 'probe_x86',
+    (0x009, 'ALU0'): 'addk', (0x009, 'ALU1'): 'addk', (0x00a, 'ALU0'): 'addk',
+    (0x00a, 'ALU1'): 'addk', (0x00b, 'ALU0'): 'addk', (0x00b, 'ALU1'): 'addk',
+    (0x010, 'LSU'): 'xlate_x86', (0x018, 'LSU'): 'probe_x86_2', (0x021, 'ALU0'): 'cmpacc_f1',
+    (0x021, 'ALU1'): 'cmpacc_f1', (0x023, 'ALU0'): 'cmpacci', (0x023, 'ALU1'): 'cmpacci',
+    (0x03b, 'LSU'): 'nop.lsu', (0x040, 'LSU'): 'ld_2', (0x043, 'LSU'): 'ldi_2',
+    (0x044, 'LSU'): 'st', (0x047, 'LSU'): 'sti', (0x048, 'ALU1'): 'scaled_index2',
+    (0x050, 'ALU1'): 'scaled_index', (0x050, 'LSU'): 'ld', (0x053, 'ALU1'): 'scaled_indexi',
+    (0x053, 'LSU'): 'ldi', (0x054, 'LSU'): 'st_2', (0x058, 'ALU1'): 'scaled_index8',
+    (0x058, 'LSU'): 'ld_hi', (0x060, 'ALU0'): 'rdsr', (0x060, 'ALU1'): 'rdsr',
+    (0x068, 'ALU1'): 'wrsr', (0x06b, 'ALU1'): 'wrsri', (0x080, 'LSU'): 'ldf64',
+    (0x088, 'ALU1'): 'sar', (0x089, 'ALU1'): 'sar_f1', (0x08a, 'ALU1'): 'sar_f2',
+    (0x08b, 'ALU1'): 'sari', (0x08b, 'LSU'): 'ldi_3', (0x08c, 'ALU1'): 'sar.c',
+    (0x08f, 'LSU'): 'sti_2', (0x090, 'ALU1'): 'shl', (0x090, 'LSU'): 'ldf',
+    (0x091, 'ALU1'): 'shl_f1', (0x092, 'ALU1'): 'shl_f2', (0x093, 'ALU1'): 'shli',
+    (0x094, 'ALU1'): 'shl.c', (0x094, 'LSU'): 'stf', (0x095, 'ALU1'): 'shl_f1.c',
+    (0x096, 'ALU1'): 'shl_f2.c', (0x097, 'ALU1'): 'shli.c', (0x098, 'ALU1'): 'shr',
+    (0x098, 'LSU'): 'ldf_2', (0x099, 'ALU1'): 'shr_f1', (0x09a, 'ALU1'): 'shr_f2',
+    (0x09b, 'ALU1'): 'shri', (0x09c, 'ALU1'): 'shr.c', (0x09c, 'LSU'): 'stf_2',
+    (0x09f, 'ALU1'): 'shri.c', (0x0a0, 'ALU1'): 'rol', (0x0a1, 'ALU1'): 'rol_f1',
+    (0x0a3, 'ALU1'): 'roli', (0x0a4, 'ALU1'): 'rol.c', (0x0a9, 'ALU1'): 'ror_f1',
+    (0x0aa, 'ALU1'): 'ror_f2', (0x0ab, 'ALU1'): 'rori', (0x0ac, 'ALU1'): 'ror.c',
+    (0x0b0, 'ALU1'): 'rcl', (0x0b4, 'ALU1'): 'rcl.c', (0x0b8, 'ALU1'): 'rcr',
+    (0x0bc, 'ALU1'): 'rcr.c', (0x0c6, 'ALU0'): 'inc16.c', (0x0c6, 'ALU1'): 'inc16.c',
+    (0x0c7, 'ALU0'): 'inc32.c', (0x0c7, 'ALU1'): 'inc32.c', (0x0c8, 'ALU0'): 'zxtb',
+    (0x0d1, 'ALU0'): 'shl1s_f1', (0x0d2, 'ALU0'): 'shl1s_f2', (0x0d3, 'ALU0'): 'shl1s',
+    (0x0d5, 'ALU0'): 'shl1s_f1.c', (0x0d6, 'ALU0'): 'shl1s_f2.c', (0x0d7, 'ALU0'): 'shl1s.c',
+    (0x0e0, 'ALU1'): 'rdsr1', (0x0f6, 'ALU0'): 'dec16.c', (0x0f7, 'ALU0'): 'dec32.c',
+    (0x100, 'ALU0'): 'add', (0x100, 'ALU1'): 'add', (0x101, 'ALU0'): 'add',
+    (0x101, 'ALU1'): 'add', (0x102, 'ALU0'): 'add', (0x102, 'ALU1'): 'add',
+    (0x103, 'ALU0'): 'addi', (0x103, 'ALU1'): 'addi', (0x104, 'ALU0'): 'add.c',
+    (0x104, 'ALU1'): 'add.c', (0x105, 'ALU0'): 'add.c', (0x106, 'ALU1'): 'add.c',
+    (0x107, 'ALU0'): 'addi.c', (0x107, 'ALU1'): 'addi.c', (0x10c, 'ALU0'): 'adc.c',
+    (0x10c, 'ALU1'): 'adc.c', (0x110, 'ALU1'): 'andn', (0x118, 'ALU0'): 'xor',
+    (0x118, 'ALU1'): 'xor', (0x119, 'ALU0'): 'xor_f1', (0x119, 'ALU1'): 'xor_f1',
+    (0x11a, 'ALU1'): 'xor_f2', (0x11b, 'ALU0'): 'xori', (0x11b, 'ALU1'): 'xori',
+    (0x11c, 'ALU0'): 'xor.c', (0x11c, 'ALU1'): 'xor.c', (0x120, 'ALU0'): 'and',
+    (0x120, 'ALU1'): 'and', (0x121, 'ALU0'): 'and_f1', (0x121, 'ALU1'): 'and_f1',
+    (0x122, 'ALU0'): 'and_f2', (0x122, 'ALU1'): 'and_f2', (0x123, 'ALU0'): 'andi',
+    (0x123, 'ALU1'): 'andi', (0x124, 'ALU0'): 'and.c', (0x124, 'ALU1'): 'and.c',
+    (0x125, 'ALU0'): 'and_f1.c', (0x125, 'ALU1'): 'and_f1.c', (0x127, 'ALU0'): 'andi.c',
+    (0x127, 'ALU1'): 'andi.c', (0x128, 'ALU0'): 'sbb', (0x128, 'ALU1'): 'sbb',
+    (0x12c, 'ALU0'): 'sbb.c', (0x12c, 'ALU1'): 'sbb.c', (0x130, 'ALU0'): 'sub_2',
+    (0x130, 'ALU1'): 'sub_2', (0x133, 'ALU0'): 'subi_2', (0x133, 'ALU1'): 'subi_2',
+    (0x134, 'ALU0'): 'sub_2.c', (0x134, 'ALU1'): 'sub_2.c', (0x135, 'ALU0'): 'sub_f1.c',
+    (0x135, 'ALU1'): 'sub_f1.c', (0x136, 'ALU0'): 'sub_f2.c', (0x136, 'ALU1'): 'sub_f2.c',
+    (0x137, 'ALU0'): 'subi_2.c', (0x137, 'ALU1'): 'subi_2.c', (0x138, 'ALU0'): 'or',
+    (0x138, 'ALU1'): 'or', (0x139, 'ALU0'): 'or_f1', (0x139, 'ALU1'): 'or_f1',
+    (0x13a, 'ALU0'): 'or_f2', (0x13a, 'ALU1'): 'or_f2', (0x13b, 'ALU0'): 'ori',
+    (0x13b, 'ALU1'): 'ori', (0x13c, 'ALU0'): 'or.c', (0x13c, 'ALU1'): 'or.c',
+    (0x13f, 'ALU0'): 'ori.c', (0x13f, 'ALU1'): 'ori.c', (0x148, 'ALU0'): 'nop.2',
+    (0x148, 'ALU1'): 'nop.2', (0x14b, 'ALU0'): 'nop', (0x14b, 'ALU1'): 'nop',
+    (0x160, 'ALU0'): 'rdsr2', (0x160, 'ALU1'): 'rdsr2', (0x163, 'ALU0'): 'andi_2.c',
+    (0x163, 'ALU1'): 'andi_2.c', (0x170, 'ALU0'): 'sub', (0x170, 'ALU1'): 'sub',
+    (0x171, 'ALU0'): 'sub_f1', (0x171, 'ALU1'): 'sub_f1', (0x172, 'ALU0'): 'sub_f2',
+    (0x172, 'ALU1'): 'sub_f2', (0x173, 'ALU0'): 'subi', (0x173, 'ALU1'): 'subi',
+    (0x174, 'ALU1'): 'sub_b26.c', (0x183, 'ALU0'): 'addil', (0x19b, 'ALU0'): 'xoril',
+    (0x1a0, 'ALU1'): 'sel_2.c2', (0x1a3, 'ALU0'): 'andil', (0x1a3, 'ALU1'): 'sel_2.c2',
+    (0x1a7, 'ALU0'): 'andil.c', (0x1a8, 'ALU1'): 'sel.c2', (0x1ab, 'ALU1'): 'sel.c2',
+    (0x1b0, 'ALU1'): 'sel_2.c3', (0x1b3, 'ALU0'): 'subil_2', (0x1b3, 'ALU1'): 'sel_2.c3',
+    (0x1b7, 'ALU0'): 'subil_2.c', (0x1bb, 'ALU0'): 'oril', (0x1e0, 'ALU1'): 'rdsr3',
+    (0x1e3, 'ALU0'): 'andil_2.c', (0x1f3, 'ALU0'): 'subil',
+}
+
+OPNAMES = {
+    0x009: 'addk', 0x00a: 'addk', 0x00b: 'addk', 0x023: 'cmpacci', 0x047: 'sti',
+    0x048: 'scaled_index2', 0x068: 'wrsr', 0x08f: 'sti_2', 0x092: 'shl_f2', 0x095: 'shl_f1.c',
+    0x096: 'shl_f2.c', 0x097: 'shli.c', 0x099: 'shr_f1', 0x09b: 'shri', 0x0a1: 'rol_f1',
+    0x0a3: 'roli', 0x0a4: 'rol.c', 0x0a9: 'ror_f1', 0x0aa: 'ror_f2', 0x0ab: 'rori',
+    0x0ac: 'ror.c', 0x0c6: 'inc16.c', 0x0c7: 'inc32.c', 0x0d1: 'shl1s_f1', 0x0d2: 'shl1s_f2',
+    0x0d3: 'shl1s', 0x0d5: 'shl1s_f1.c', 0x0d6: 'shl1s_f2.c', 0x0d7: 'shl1s.c', 0x0f6: 'dec16.c',
+    0x0f7: 'dec32.c', 0x100: 'add', 0x101: 'add', 0x102: 'add', 0x103: 'addi', 0x104: 'add.c',
+    0x105: 'add.c', 0x106: 'add.c', 0x107: 'addi.c', 0x10c: 'adc.c', 0x118: 'xor',
+    0x119: 'xor_f1', 0x11a: 'xor_f2', 0x11b: 'xori', 0x11c: 'xor.c', 0x120: 'and',
+    0x121: 'and_f1', 0x122: 'and_f2', 0x123: 'andi', 0x124: 'and.c', 0x125: 'and_f1.c',
+    0x127: 'andi.c', 0x128: 'sbb', 0x12c: 'sbb.c', 0x130: 'sub_2', 0x133: 'subi_2',
+    0x134: 'sub_2.c', 0x135: 'sub_f1.c', 0x136: 'sub_f2.c', 0x137: 'subi_2.c', 0x138: 'or',
+    0x139: 'or_f1', 0x13a: 'or_f2', 0x13b: 'ori', 0x13c: 'or.c', 0x13f: 'ori.c', 0x148: 'nop.2',
+    0x14b: 'nop', 0x160: 'rdsr2', 0x163: 'andi_2.c', 0x170: 'sub', 0x171: 'sub_f1',
+    0x172: 'sub_f2', 0x173: 'subi', 0x174: 'sub_b26.c', 0x183: 'addil', 0x1a0: 'sel_2.c2',
+    0x1a7: 'andil.c', 0x1a8: 'sel.c2', 0x1ab: 'sel.c2', 0x1b0: 'sel_2.c3', 0x1b7: 'subil_2.c',
+    0x1e0: 'rdsr3',
+}
+
+# A second name for a pair whose sites are two operations, selected by a field
+# rather than by the opcode: {(opcode, slot): (field, value, name)}.
+OPNAMES_ALT = {
+    (0x068, 'ALU1'): ('type', 0, 'divstep'),
+}
+
+LISTING_WORDS = True
+
+
+def opname(op, slot=None):
+    """Mnemonic for an opcode in a slot, or its 9-bit binary spelling."""
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op) or format(op, "09b")
+
+
+def named(op, slot=None):
+    """The established mnemonic, or None when this project has not named the opcode.
+
+        nm = named(o.op, o.slot)
+        if nm is None:
+            ...            # unnamed: this predicate cannot answer. Decide, do not fall through.
+        elif nm.startswith("add"):
+            ...
+    """
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op)
+
+
+IMM8_ZERO_EXTEND = frozenset([0x0CB])
+
+
+def select_mnemonic(op, slot):
+    """The mnemonic the select family's two render branches print for `op` in `slot`.
+
+    ONE COPY OF THE CHOICE, read by both branches of `fmt_op` and by the clause over
+    them. The fallback is the raw 3-bit class, `sel.cK`; where the database holds a
+    name for the pair, that name prints instead. `0x1a0` is the one pair that has one
+    today, and before this function existed its 715 register-form sites printed
+    `sel.c2` -- identical to `0x1a8`, the opcode one bit away whose separateness is
+    the entire content of the name.
+
+    THE SPECIAL-REGISTER PAIRS ARE EXCLUDED FROM THE NAME, not from the family.
+    `0x1e0` and `0x1e8` reach these branches only at the `Op.type` values where the
+    type field says they are NOT the special-register move their record names, so
+    `rdsr3` describes a different operation from the site in hand and only the class
+    spelling may print. Taking the record's name here would have relabeled 28 sites
+    `rdsr3` with no evidence reaching any of them.
+    """
+    cls = "sel.c%d" % ((op >> 4) & 7)
+    if op in SR_BANK:
+        return cls
+    return named(op, slot) or cls
+
+
+MODULE_TABLE = 0x18A800
+
+
+def module_table(img, addr=None):
+    """[(start, end)] for the separately-based code modules, read from the table at `addr`.
+
+    `addr` defaults to MODULE_TABLE only for a 4.4.03 image; any other build must pass its own
+    table address, because 4.4.03's module positions read on another build are another build's
+    code (a 4.4.03 module address was once cited as a 4.5.2 writer site).
+
+    Still PASS it rather than expecting a default: 4.4.03's positions read on another build are
+    another build's code, and only the address is established.
+
+    Rows are u32 pairs at stride 8. Reading stops at the first row that does not continue the
+    chain -- each module's `start` equals the previous row's `end` -- so a wrong `addr` yields
+    fewer than two rows and RAISES rather than returning a plausible table. On 4.4.03 the
+    chain is five rows, 0x17deb0-0x1811a0, the one 13,040-byte window of the code segment that
+    holds no direct branch target.
+
+    An `addr` INSIDE the table would read a valid-looking suffix of it, so it also raises when
+    the row before `addr` chains into the first row read -- `addr` must be the table's head.
+    """
+    if addr is None:
+        if getattr(img, "build", "4.4.03") != "4.4.03":   # an Image subclass/stub without .build keeps the old default
+            raise ValueError("module_table: MODULE_TABLE (0x%x) is 4.4.03's; this image is CMS %s -- pass its "
+                             "table address"
+                             % (MODULE_TABLE, img.build))
+        addr = MODULE_TABLE
+    head = addr
+    rows = []
+    while addr + 8 <= len(img.data):
+        s = int.from_bytes(img.data[addr:addr + 4], "little")
+        e = int.from_bytes(img.data[addr + 4:addr + 8], "little")
+        if not (CODE_START <= s < e <= DATA_START) or (rows and s != rows[-1][1]):
+            break
+        rows.append((s, e))
+        addr += 8
+    if len(rows) < 2:
+        raise ValueError("no chained module table at 0x%x (%d rows) -- wrong build or address. "
+                         "A build need not HAVE one: 4.5.2 is packed and its modules are its "
+                         "unpacker's records: a list of (start, end) pairs rather than a "
+                         "table in the image. Pass that list as `table=`"
+                         % (head, len(rows)))
+    if head >= 8:
+        ps = int.from_bytes(img.data[head - 8:head - 4], "little")
+        pe = int.from_bytes(img.data[head - 4:head], "little")
+        if CODE_START <= ps < pe == rows[0][0]:
+            raise ValueError("0x%x is inside a module table, not its head (row before it chains)"
+                             % head)
+    return rows
+
+
+def form_b_target(o, table):
+    """(module, target) for a module-relative branch, or None if `o` is not one."""
+    if o.slot != "BRU" or not o.ind or not o.b7_22:
+        return None
+    off = bits(o.word, 0, 23)
+    k = off >> 10
+    if k >= len(table):
+        raise ValueError("form-B branch at 0x%x names module %d of %d" % (o.addr, k, len(table)))
+    return k, table[k][0] + (off & 0x3FF) * 8
+
+
+_PARSE_MAP = None
+
+
+def _parse_shape(text):
+    """The operand shape of a rendering: a register as `R`, a hex literal as `H`, a decimal as `D`, and any other word as `N`."""
+    rest = text[len(text.split()[0]):].strip()
+    # A TRAILING `?` IS A MARK, NOT AN OPERAND. Without this the shape of `shli R,R,D?` differs
+    # from `addi R,R,D` and the key misses `parse_map`'s entry -- the mechanism behind the 9,791
+    # sites the immediate mark cost the parser before the grammar knew about it.
+    rest = rest.rstrip("?")
+    t = re.sub(r"%[a-z0-9]+", "R", rest)
+    t = re.sub(r"0x[0-9a-f]+", "H", t)
+    t = re.sub(r"\b\d+\b", "D", t)
+    return re.sub(r"[a-z_][a-z0-9_.]*", "N", t)
+
+
+def parse_map(img, table=None):
+    """{(slot, token, shape): sorted[opcode]}, built by RENDERING every live site.
+
+    Discovered, not typed: a hand-kept name->opcode table would drift from fmt_op the moment a
+    family renderer changed, and fmt_op generates names no table holds -- `sel.c2`, `wrsr3`.
+    """
+    global _PARSE_MAP
+    if table is not None:
+        return table
+    if _PARSE_MAP is None:
+        m = defaultdict(set)
+        for a in img.order:
+            for o in img.bundles[a].ops:
+                if o.op is None or o.is_nop:
+                    continue
+                t = img.fmt_op(o).strip()
+                m[(o.slot, t.split()[0], _parse_shape(t))].add(o.op)
+        _PARSE_MAP = {k: sorted(v) for k, v in m.items()}
+    return _PARSE_MAP
+
+
+_WIDTH_OF = {v: k for k, v in WIDTH_SUFFIX.items()}
+
+
+def _reg(t):
+    return REGNAMES.index(t)
+
+
+def _width_of(tok):
+    """The width fmt_op's suffix stands for; 3 is the unsuffixed default (WIDTH_SUFFIX[3] == "")."""
+    m = re.search(r"(\.w0|\.w1|\.b|\.h)$", tok)
+    return _WIDTH_OF.get(m.group(1), 3) if m else 3
+
+
+def parse_op(slot, text, img, table=None):
+    """Fields from one rendering, or raise ValueError.
+
+    Returns (fields, candidates). `fields` carries everything but `type`, which the text never
+    holds -- bits 29-31 are the bundle's at the carrier slot and a caller supplies them, exactly
+    as `encode()` requires. `candidates` is every opcode the key admits: one element when the text
+    determines the operation, several when it does not, and a caller that ignores it is taking the
+    canonical lowest opcode without being told.
+    """
+    text = text.strip()
+    if "<" in text:
+        raise ValueError("a NOTE, not an operand: %r -- `<imm32 unavailable in ALU1>` is constant "
+                         "text and the low byte it stands in for is not in the line at all" % text)
+    tok = text.split()[0]
+    cands = parse_map(img, table).get((slot, tok, _parse_shape(text)))
+    if not cands:
+        raise ValueError("no live site renders %r in %s" % (text, slot))
+    op = cands[0]
+    rest = text[len(tok):].strip()
+    f = {"op": op}
+
+    m = re.match(r"(%\w+),\[(%\w+)\]\s+; sel=(\d+)\??$", rest)          # load
+    if m:
+        f.update(rd=_reg(m.group(1)), rb=_reg(m.group(2)), ra=int(m.group(3)),
+                 width=_width_of(tok))
+        return f, cands
+    m = re.match(r"\[(%\w+)\],(%\w+)\s+; sel=(\d+)\??$", rest)          # store
+    if m:
+        f.update(rb=_reg(m.group(1)), ra=_reg(m.group(2)), rd=int(m.group(3)),
+                 width=_width_of(tok))
+        return f, cands
+    m = re.match(r"(%\w+),\[sel(\d+):(\d+)\]\??$", rest)                 # imm-form load
+    if m:
+        f.update(rd=_reg(m.group(1)), ra=int(m.group(2)), imm8=int(m.group(3)))
+        return f, cands
+    m = re.match(r"\[sel(\d+):(\d+)\],(%\w+)\??$", rest)                 # imm-form store
+    if m:
+        f.update(rd=int(m.group(1)), imm8=int(m.group(2)), ra=_reg(m.group(3)))
+        return f, cands
+    m = re.match(r"(%\w+),sr(\d+)$", rest)                                  # rdsr
+    if m:
+        f.update(rd=_reg(m.group(1)), ra=int(m.group(2)), rb=0, width=0)
+        return f, cands
+    m = re.match(r"sr(\d+),(%\w+)(?:,rd=(%\w+))?$", rest)                   # wrsr
+    if m:
+        f.update(ra=int(m.group(1)), rb=_reg(m.group(2)),
+                 rd=_reg(m.group(3)) if m.group(3) else 0, width=0)
+        return f, cands
+    m = re.match(r"(%\w+),(%\w+),\{lo8=0x([0-9a-f]{2})\}$", rest)          # form 1/2
+    if m:
+        f.update(rd=_reg(m.group(1)), ra=_reg(m.group(2)), imm8=int(m.group(3), 16))
+        return f, cands
+    m = re.match(r"(%\w+),(%\w+),(%\w+)(?:,\+(\d+))?$", rest)              # register form
+    if m:
+        f.update(rd=_reg(m.group(1)), ra=_reg(m.group(2)), rb=_reg(m.group(3)),
+                 width=_width_of(tok))
+        if m.group(4) is not None:
+            # `addk`'s trailing `+N` is `4 * (op & 3) + width` (fmt_op:916), so it carries BOTH
+            # the opcode's low two bits and the width. That makes this family fully invertible
+            # and collapses its key, which admits four opcodes, to exactly one.
+            k = int(m.group(4))
+            f["op"] = (op & ~3) | (k >> 2)
+            f["width"] = k & 3
+            cands = [f["op"]]
+        return f, cands
+    m = re.match(r"(%\w+),(%\w+),0x([0-9a-f]{8})$", rest)                   # long-immediate form
+    if m:
+        # THE PRINTED CONSTANT IS THE BUNDLE'S imm32, NOT THE OPERATION'S LOW BYTE. The word's
+        # bits 0-7 are zero at all 13,192 such sites in 4.5.2, so they are recoverable by rule
+        # rather than from the text; `imm32` comes back beside the fields for a caller rebuilding
+        # the whole bundle.
+        f.update(rd=_reg(m.group(1)), ra=_reg(m.group(2)), imm8=0,
+                 _imm32=int(m.group(3), 16))
+        return f, cands
+    # `\??$` because fmt_op marks an immediate whose EXTENSION is not established, the same way
+    # it marks a model-derived selector four patterns up. The mark is not data: it costs the
+    # parser 9,791 sites when the grammar does not know it, which is what this `?` buys back.
+    m = re.match(r"(%\w+),(%\w+),(-?\d+|0x[0-9a-f]+)\??$", rest)             # imm form
+    if m:
+        v = int(m.group(3), 0)
+        f.update(rd=_reg(m.group(1)), ra=_reg(m.group(2)), imm8=v & 0xFF)
+        return f, cands
+    raise ValueError("no operand form matches %r for %s %s" % (rest, slot, tok))
+
+
+import argparse
+import contextlib
+import io
+import tempfile
+
+SLOTS = ("ALU0", "ALU1", "LSU", "BRU")
+
+# The class names are defined ONCE and read by both the refusing path and the gate's census,
+# so a class the gate counts cannot be one text mode never names.
+REFUSAL = {
+    "listing-opcode-unstated":
+        "a line in the listing dialect states no `{op=0xNNN}`, and a mnemonic the renderer prints "
+        "does not always name one opcode",
+    "listing-renders-nothing":
+        "no word of the stated opcode renders that text, so the line is not this renderer's own "
+        "spelling of the operation",
+    "listing-ambiguous":
+        "several words of the stated opcode render that text, because the listing prints fewer "
+        "fields than the encoding carries",
+    "sr-operands-unprinted":
+        "the special-register move pair prints two of its four operand fields; the field its "
+        "direction drops is real data and is not on the line",
+    "ambiguous-key":
+        "the (slot, token, shape) key admits more than one operation word",
+    "name-not-in-table":
+        "the shipped opcode table names no operation that way in that slot, so the line does "
+        "not reach an opcode",
+    "note-not-operand":
+        "the rendering carries constant text in place of an operand, and the value it stands "
+        "for is absent from the line",
+    "filler-unprinted":
+        "the filler rendering names neither filler opcode nor the operand bits it carries",
+    "incomplete-line":
+        "the line does not carry the parts a rendering has",
+}
+
+# A rendered token never begins with one of these: `_parse_shape`'s alphabet puts registers,
+# brackets and commas in the OPERAND, and a mnemonic is alphanumeric or the nine opcode bits.
+# `check_degenerate` asserts that over every rendering in the image, so this cannot start
+# refusing real text.
+OPERAND_FIRST = "%,["
+
+SHAPE_HINT = ("a complete line is `[SLOT] MNEMONIC OPERANDS`, exactly as a listing prints it "
+              "-- `ALU1 ori %r34,%zero,5`, `LSU st [%r42],%r41  ; sel=28`, "
+              "`BRU call 0x0fa540`. `mnemonics` lists what can be typed, and "
+              "`fields --slot S --op N ...` reaches an encoding no text names")
+
+_MAXQ = 72
+
+
+def _q(text):
+    """One input line, quoted and BOUNDED. Without the bound a 20,000-character token
+    becomes a 20,000-character error message."""
+    t = text.strip()
+    return repr(t if len(t) <= _MAXQ else t[:_MAXQ] + "...")
+
+
+class Refused(Exception):
+    """A rendering that does not determine a word. `cls` is a key of REFUSAL."""
+
+    def __init__(self, cls, detail):
+        assert cls in REFUSAL, "unnamed refusal class %r" % cls
+        Exception.__init__(self, "%s: %s -- %s" % (cls, REFUSAL[cls], detail))
+        self.cls, self.detail = cls, detail
+
+
+# ---------------------------------------------------------------- the image's own geometry
+
+_GEOM = {}
+
+
+# ---------------------------------------------------------------- the image-free source
+
+_TABLES = {}
+_COMPOSER = {}
+TABLES_NAME = "isa-bundles.json"
+# The subcommands whose SUBJECT is an image: each reports a census of one, so none of them has
+# a meaning without it. `asm`, `fields`, `emit` and `build` are not here -- the first two
+# compose, and the second two take their file positionally or read none.
+IMAGE_SUBS = ("gate", "degenerate", "templates", "compare")
+
+
+def tables(path=None):
+    """`data/isa-bundles.json`: the layouts, the candidate sets and the defaults a
+    composed bundle needs, so a reader needs no firmware of their own.
+    """
+    key = path or os.environ.get("TM_BUNDLES") or "default"
+    if key in _TABLES:
+        return _TABLES[key]
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [path] if path else []
+    cands += [os.environ.get("TM_BUNDLES")] if os.environ.get("TM_BUNDLES") else []
+    cands += [os.path.join(here, "..", "data", TABLES_NAME),
+              os.path.join(here, "..", "release", "data", TABLES_NAME),
+              os.path.join(here, "..", "analysis", TABLES_NAME)]
+    for c in cands:
+        if c and os.path.exists(c):
+            raw = json.load(open(c))
+            break
+    else:
+        raise ValueError("no bundle table found; set TM_BUNDLES to data/" + TABLES_NAME)
+    if raw.get("schema") != 1:
+        raise ValueError("%s carries schema %r and this file reads 1" % (c, raw.get("schema")))
+    _TABLES[key] = raw
+    return raw
+
+
+def composer(path=None):
+    """The source a text-mode assembly reads when no image was supplied.
+
+    The tables ride on `.tables`, and that attribute is what every helper below branches on.
+    """
+    key = path or "default"
+    if key in _COMPOSER:
+        return _COMPOSER[key]
+    raw = struct.pack("<4I", 0xA0, (1 << 31) | (0x138 << 20) | 0xA1, 0xA2, 0xA3)
+    # THE PREFIX DOES NOT NAME THIS TOOL. `release-gen` stage 9 repoints every mention of
+    # this file's own name at the published tool's, and refuses one that is neither a message
+    # prefix nor a module qualifier -- so a temp-file prefix carrying it stops the generator.
+    fh = tempfile.NamedTemporaryFile(prefix="composed-bundle-", suffix=".bin", delete=False)
+    fh.write(raw)
+    fh.close()
+    # THE DECODER'S BANNER IS NOISE HERE AND NAMES A TEMP FILE. `Image.__init__` prints one
+    # line per image to stderr, so every composed assembly would open with `CMS unknown image
+    # composed-bundle-XXXX.bin -- build UNKNOWN`, which is true of this four-word buffer and
+    # says nothing to a reader assembling one operation. Only THAT line is dropped: anything
+    # else the construction writes is re-emitted, because a decoder that fails quietly here
+    # would fail quietly for every composed word after it.
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        img = Image(fh.name, code_start=0, data_start=len(raw))
+    for line in buf.getvalue().splitlines():
+        if os.path.basename(fh.name) not in line:
+            print(line, file=sys.stderr)
+    img.tables = tables(path)
+    img.compose_layout = {}
+    _COMPOSER[key] = img
+    return img
+
+
+def _tbl(img):
+    """The tables, when this source is the composer, or None for a real image."""
+    return getattr(img, "tables", None)
+
+
+def _parse_table(img):
+    """The (slot, token, shape) -> opcodes map to hand `parse_op`, or None to let it
+    census the image it was given."""
+    t = _tbl(img)
+    if t is None:
+        return None
+    key = (id(img), "parse")
+    if key not in _TABLES:
+        _TABLES[key] = {tuple(k.split("|", 2)): list(v) for k, v in t["parse"].items()}
+    return _TABLES[key]
+
+
+def _noncarrier_type(img, slot, text, default, fields=None, imm32=None):
+    """Bits 29-31 for a NON-CARRIER slot: the default where it RENDERS BACK, else the lowest
+    value that does.
+
+    Off the carrier those three bits are a live operation field and `select_mnemonic` reads them,
+    so a word built at the default can render as a DIFFERENT operation than the line it came from.
+    Typing `110010000 %r0,%r0,%r0` at bits 29-31 = 0 gives `19000003`, which renders
+    `sel.c1 %r0,%r0,%r0`; at 1 it gives `39000003`, which renders back. 101 parse keys admit a set
+    of values that excludes 0 and 96 of them reach the encoder with no refusal in front of them.
+
+    THE TEST IS PER WORD AND NOT PER KEY. A first version carried the admitted set in the table,
+    keyed on `(slot, token, shape)` and built by rendering SAMPLED operands -- and a key's set is
+    then a union over the operands sampled, which can miss a value that the operands actually in
+    hand admit. It overrode the default on 119 of the image's own renderings where the template
+    path agreed with it, which is a wrong word introduced by a guard against wrong words. Here the
+    word is built, rendered, and compared against the text that produced it, so nothing is
+    sampled and nothing is keyed.
+
+    Returns (bits, note).
+    """
+    if _tbl(img) is None or fields is None:
+        return default, ""
+
+    def renders(bits):
+        try:
+            o = Op(0, slot, encode(slot, bits, **fields))
+        except Exception:
+            return False
+        # A BOOL IS NOT AN IMM32 WORD. `_template`'s own fourth argument is the flag
+        # `imm32 is not None`, and passing it here set o.imm32 = False, which is not
+        # None, so `fmt_op` rendered the long-immediate form and no value of the
+        # three bits ever matched the line.
+        assert not isinstance(imm32, bool), "imm32 must be a word or None, not a flag"
+        o.imm32 = imm32
+        try:
+            # WHITESPACE IS THE RENDERER'S, NOT THE LINE'S. `fmt_op` pads the mnemonic to a
+            # column and an input line does not, so comparing the raw strings never matches and
+            # the chooser reports that no value renders back for every line it sees.
+            return " ".join(img.fmt_op(o).split()) == " ".join(text.split())
+        except Exception:
+            return False
+
+    if renders(default):
+        return default, ""
+    for bits in range(8):
+        if bits != default and renders(bits):
+            return bits, ("bits 29-31 are %d: at %d this rendering is a different operation, and "
+                          "%d is the lowest value that renders back" % (bits, default, bits))
+    return default, ("bits 29-31 are %d and no value of them renders back as this line, so the "
+                     "word is the encoder's and the round trip is not a check here" % default)
+
+
+def _compose_row(img, slot, imm32):
+    """The layout a composed bundle uses for `slot`: the smallest one that carries it, with an
+    imm32 word where one is wanted.
+
+    Chosen by the SLOTS, which settle the bundle type and -- in type 0 -- molecule bit 63,
+    so nothing about the bundle is looked up in somebody else's code.
+    """
+    rows = [r for r in img.tables["layouts"]
+            if slot in r["slots"] and (r["imm32_offset"] is not None) == bool(imm32)]
+    if not rows:
+        raise ValueError("no bundle layout carries a %s slot%s"
+                         % (slot, " with an imm32 word" if imm32 else ""))
+    want = img.tables["defaults"]["commit"]["value"]
+    # SMALLEST, THEN NO MEMORY SLOT BESIDE THE OPERATION. Two 8-byte layouts carry an ALU1
+    # operation -- type 1 pairs it with an LSU slot and type 2 with ALU0 -- and the filler in
+    # an LSU slot is still decoded as a load or a store, so the layout that cannot hold one
+    # wins. For LSU and BRU operations the slots leave no choice.
+    rows.sort(key=lambda r: (r["size"], any(s == "LSU" for s in r["slots"] if s != slot),
+                             r["commit"] != want, len(r["slots"]), r["type"]))
+    return rows[0]
+
+
+def _compose_bundle(img, slot, imm32, text=None, fields=None, imm32_value=None):
+    """(the bundle's bytes with every other slot filler, bits 29-31 for `slot`).
+
+    No byte here was copied out of a bundle somebody else wrote: the filler opcode is the
+    table's and goes through `encode` like any operation, and the three header bits come from
+    a rule.
+    """
+    t = img.tables
+    row = _compose_row(img, slot, imm32)
+    img.compose_layout[slot] = row
+    carrier = t["header"]["carrier"][str(row["type"])]
+    commit, nc = (t["defaults"]["commit"]["value"],
+                  t["defaults"]["noncarrier_type"]["value"])
+
+    # THREE READINGS OF BITS 29-31, one per slot. At the carrier they are
+    # `(commit << 2) | type`. In the 128-bit molecule's LSU word they are molecule 125-127:
+    # bit 127 is that molecule's commit bit and 125-126 are free for software use, per
+    # `US6738892B1`. Everywhere else they are a live operation field, and the table's
+    # non-carrier default stands in for what the line does not carry.
+    def bits(s):
+        if s == carrier:
+            return (commit << 2) | row["type"]
+        if row["type"] == 0 and s == t["header"]["commit2_slot"]:
+            return ((t["defaults"]["commit2"]["value"] & 1) << 2
+                    | (t["defaults"]["software_bits"]["value"] & 3))
+        return nc if text is None or s != slot else nc_text
+
+    nc_text, note = ((nc, "") if text is None else
+                     _noncarrier_type(img, slot, text, nc, fields, imm32_value))
+    img.compose_note = note
+    out = bytearray(row["size"])
+    for s, off in row["slots"].items():
+        if s == slot:
+            continue              # `_patch` writes the operation here; filling it is wasted
+        if s not in t["filler"]:
+            # A type-3 bundle always decodes a BRU slot, so there is no branch filler to put
+            # beside a composed ALU0 operation. A zero word there decodes as an unconditional
+            # branch to offset 0, so the line is refused rather than shipped with a branch
+            # nobody wrote.
+            raise Refused("incomplete-line",
+                          "a composed %s bundle needs a %s operation too, and no filler "
+                          "encoding exists for that slot: write both slots as source and "
+                          "assemble with `build`" % (slot, s))
+        struct.pack_into("<I", out, off,
+                         encode(s, bits(s), **dict(t["filler"][s]["fields"])) & 0xFFFFFFFF)
+    if row["imm32_offset"] is not None:
+        struct.pack_into("<I", out, row["imm32_offset"], (imm32 or 0) & 0xFFFFFFFF)
+    return bytes(out), bits(slot)
+
+
+def layout(bundle):
+    """The key a slot-offset map is read under: a bundle type does not settle the layout.
+
+    Type 0 holds a BRU slot only when `commit` is set, and type 2 loses its ALU1 slot to the
+    imm32 word, so the decoder's own slot list is the identity.
+    """
+    return (bundle.type, tuple(o.slot for o in bundle.ops))
+
+
+def slot_offsets(img):
+    """{layout: {slot: byte offset}}, MEASURED by probing one bundle of each layout.
+
+    `Image._decode` assigns words to slots, and a copy of that mapping typed here would be a
+    fork of it: the first version of `engasm`'s equivalent table had one layout's two slots
+    the wrong way round. So for one bundle of each layout this writes a distinct low byte at
+    each word and reads back which slot carries it. The low byte decides no part of a
+    bundle's structure -- not its type, its commit bit or its imm32 form -- so the probe
+    cannot move what it measures.
+    """
+    key = id(img)
+    if key in _GEOM:
+        return _GEOM[key]
+    out = {}
+    for a in img.order:
+        b = img.bundles[a]
+        if layout(b) in out:
+            continue
+        probes = {k: (img.w(a + 4 * k) & ~0xFF) | (0xA0 + k) for k in range(b.size // 4)}
+        got = _decode_bundle(img, a, probes)
+        assert layout(got) == layout(b), ("the probe changed the layout of 0x%06x" % a)
+        off = {}
+        for op in got.ops:
+            hits = [k for k, v in probes.items() if (v & 0xFF) == (op.word & 0xFF)]
+            assert len(hits) == 1, "the probe did not identify %s at 0x%06x" % (op.slot, a)
+            off[op.slot] = 4 * hits[0]
+        assert len(off) == len(got.ops), "a slot was lost probing 0x%06x" % a
+        out[layout(b)] = off
+    _GEOM[key] = out
+    return out
+
+
+def _decode_bundle(img, addr, words):
+    """The bundle at `addr` re-decoded with some words replaced, through the decoder itself
+    and without writing the image back to disk. `words` maps word index to value."""
+    b = img.bundles[addr]
+    raw = bytearray(img.data[addr:addr + b.size])
+    for k, w in words.items():
+        struct.pack_into("<I", raw, 4 * k, w & 0xFFFFFFFF)
+    save = img.data
+    try:
+        img.data = img.data[:addr] + bytes(raw) + img.data[addr + b.size:]
+        return _one_bundle(img, addr)
+    finally:
+        img.data = save
+
+
+def _one_bundle(img, addr):
+    """The bundle at `addr`, decoded from `img.data` as it stands, by `Image._decode` and
+    not by a second copy of it."""
+    sub = Image.__new__(Image)
+    sub.path, sub.data, sub.build = img.path, img.data, img.build
+    sub.code_start, sub.data_start = addr, addr + img.bundles[addr].size
+    sub.decoded_past_code = False
+    sub.bundles, sub.order = {}, []
+    sub._decode()
+    sub._index()
+    assert addr in sub.bundles, "bundle 0x%06x did not re-decode" % addr
+    return sub.bundles[addr]
+
+
+def bundle_bytes(img, addr):
+    b = img.bundles[addr]
+    return img.data[addr:addr + b.size]
+
+
+_FILLER = {}
+
+
+def filler_tokens(img):
+    """The tokens the renderer emits for a filler operation, taken FROM the renderer."""
+    if id(img) in _FILLER:
+        return _FILLER[id(img)]
+    out = set()
+    for slot, op in (("ALU0", ALU_FILLER_OP), ("ALU1", ALU_FILLER_OP),
+                     ("ALU0", ALU_FILLER_OP_2), ("LSU", LSU_FILLER_OP),
+                     ("LSU", LSU_FILLER_OP_2)):
+        o = Op(0, slot, op << 20)
+        if o.is_nop:
+            out.add(img.fmt_op(o).strip().split()[0])
+    assert out, "the renderer emits no filler token -- the probe is wrong, not the renderer"
+    _FILLER[id(img)] = out
+    return out
+
+
+# ---------------------------------------------------------------- BRU: the discovered map
+
+_BRU_MAP = {}
+_BRU_LOST = {}
+_BRU_POP = {}
+_BRU_FIELDS = ("type", "cond", "b24", "ind", "target", "b7_22", "ra", "b0")
+
+
+def _asm_reg(tok):
+    """A register operand's number. `%lrN` is `ra` 58+N, which REGNAMES does not spell."""
+    m = re.match(r"^%lr(\d)$", tok)
+    if m:
+        return 58 + int(m.group(1))
+    if tok not in REGNAMES:
+        raise ValueError("%r is not a register name" % tok)
+    return REGNAMES.index(tok)
+
+
+def _bru_text_fields(img, token, text):
+    """{field: value} the BRU operand text determines, or raise ValueError.
+
+    Only the fields the line actually carries. Everything else is left to the candidate set,
+    so a field the printer drops cannot be filled in by this function's own default.
+    """
+    rest = text[len(token):].strip()
+    if rest == "":
+        return {}
+    # A module-relative branch prints a RESOLVED target plus its module. Bits 0-22 are
+    # `module << 10 | slot` and the target is `table[module].start + slot * 8`, so the pair
+    # inverts exactly -- and a build whose module table is unreadable prints the raw fields
+    # instead, which invert directly.
+    # The raw fallback, printed where the module table is not readable. It carries the `,b0`
+    # mark the resolved form carries, and a grammar that omitted it read every BRU site of a
+    # build without a module table as unparseable.
+    m = re.match(r"^module=(\d+),slot=(\d+)(,b0)?$", rest)
+    if m:
+        f = _off_fields((int(m.group(1)) << 10) | int(m.group(2)))
+        if bool(m.group(3)) != bool(f["b0"]):
+            raise ValueError("the printed b0 mark and bit 0 of the slot disagree")
+        return f
+    m = re.match(r"^(?:\S+ \()?0x([0-9a-f]+)\)?\s+; module (\d+), relative(,b0)?$", rest)
+    if m:
+        tbl = module_table(img)
+        k, tgt = int(m.group(2)), int(m.group(1), 16)
+        if not tbl or k >= len(tbl):
+            raise ValueError("module %d is outside this build's table" % k)
+        d = tgt - tbl[k][0]
+        if d < 0 or d % 8 or d // 8 >= 1024:
+            raise ValueError("0x%06x is not a slot of module %d" % (tgt, k))
+        f = _off_fields((k << 10) | (d // 8))
+        if bool(m.group(3)) != bool(f["b0"]):
+            raise ValueError("the printed b0 mark and bit 0 of the slot disagree")
+        return f
+    m = re.match(r"^(%\w+)(,b0)?$", rest)
+    if m:
+        return {"ind": 1, "b7_22": 0, "ra": _asm_reg(m.group(1)), "b0": 1 if m.group(2) else 0}
+    m = re.match(r"^(?:\S+ \()?0x([0-9a-f]+)\)?$", rest)
+    if m:
+        return {"ind": 0, "target": int(m.group(1), 16)}
+    raise ValueError("no BRU operand form matches %r" % rest)
+
+
+def _off_fields(off):
+    """The indirect form's three fields from the 23 bits they share."""
+    return {"ind": 1, "b7_22": (off >> 7) & 0xFFFF, "ra": (off >> 1) & 0x3F, "b0": off & 1}
+
+
+def bru_map(img):
+    """{(token, shape): sorted[hidden field tuple]}, built by rendering every BRU site.
+
+    `parse_map` covers the ALU and LSU slots and skips the BRU, whose operations carry no
+    opcode. This is its counterpart and is built the same way: the candidate set is what the
+    image renders, so a field the printer drops shows up as a key with several candidates
+    rather than as a default this file picks.
+    """
+    key = id(img)
+    if key in _BRU_MAP:
+        return _BRU_MAP[key]
+    t = _tbl(img)
+    if t is not None:
+        # The table's lists are already in the generator's rank order, lowest field values
+        # first, so a candidate list leads with the same set an image census ranks first at
+        # 76 of the 77 keys both hold.
+        m = {tuple(k.split("|", 1)): [tuple((n, v) for n, v in c) for c in cs]
+             for k, cs in t["bru"].items()}
+        _BRU_MAP[key] = m
+        _BRU_LOST[key] = {}
+        _BRU_POP[key] = {k: {c: 0 for c in cs} for k, cs in m.items()}
+        return m
+    m, lost, pop = {}, {}, {}
+    for a in img.order:
+        for o in img.bundles[a].ops:
+            if o.slot != "BRU":
+                continue
+            t = img.fmt_op(o).strip()
+            tok = t.split()[0]
+            k = (tok, _parse_shape(t))
+            try:
+                given = _bru_text_fields(img, tok, t)
+            except ValueError as e:
+                # ONE UNREADABLE RENDERING MUST NOT TAKE THE WHOLE MAP WITH IT, and it must
+                # not vanish either: the key is recorded as lost, and asking for it raises.
+                # Letting the exception out of here read every BRU site of a build whose
+                # module table is unreadable as unparseable, which is 10,708 of them.
+                lost[k] = (str(e), lost.get(k, ("", 0))[1] + 1)
+                continue
+            hid = tuple((n, getattr(o, n)) for n in _BRU_FIELDS
+                        if n not in given and getattr(o, n) is not None)
+            m.setdefault(k, set()).add(hid)
+            pop.setdefault(k, {})[hid] = pop.setdefault(k, {}).get(hid, 0) + 1
+    _BRU_POP[key] = pop
+    _BRU_LOST[key] = lost
+    _BRU_MAP[key] = {k: sorted(v) for k, v in m.items()}
+    return _BRU_MAP[key]
+
+
+# ---------------------------------------------------------------- templates
+
+_TMPL = {}
+
+
+def discover_template(img, slot, imm32=False):
+    """The address of the most populous bundle layout that carries `slot` with every other
+    operation slot filler, which is the layout a composed bundle wants: one live operation
+    and nothing else of the template's own behavior left running.
+
+    Discovered rather than listed. A named set of template addresses goes stale against a
+    different build, and this is the same census `isaasm` prints, taken from the image in
+    hand.
+    """
+    key = (id(img), slot, imm32)
+    if key in _TMPL:
+        return _TMPL[key]
+    pop, first = {}, {}
+    for a in img.order:
+        b = img.bundles[a]
+        if b.slot(slot) is None:
+            continue
+        if any(not o.is_nop for o in b.ops if o.slot != slot):
+            continue
+        if imm32 != (b.imm32 is not None):
+            continue
+        k = (b.type, b.commit, tuple(sorted(o.slot for o in b.ops)))
+        pop[k] = pop.get(k, 0) + 1
+        first.setdefault(k, a)
+    if not pop:
+        raise ValueError("no bundle in this image carries a %s slot with every other slot "
+                         "filler%s" % (slot, " and an imm32 word" if imm32 else ""))
+    best = max(pop, key=lambda k: (pop[k], -first[k]))
+    _TMPL[key] = (first[best], pop[best])
+    return _TMPL[key]
+
+
+# ---------------------------------------------------------------- assembling
+
+class Asm:
+    """One assembled operation and the bundle it would sit in."""
+
+    def __init__(self, slot, word, text, template, bundle, candidates=None, note=""):
+        self.slot, self.word, self.text = slot, word, text
+        self.template, self.bundle = template, bundle
+        self.candidates, self.note = candidates, note
+
+    def words(self):
+        return [struct.unpack_from("<I", self.bundle, 4 * k)[0]
+                for k in range(len(self.bundle) // 4)]
+
+    def line(self):
+        return "%s    ; %-5s %s%s" % (" ".join("%08x" % w for w in self.words()),
+                                      self.slot, self.text,
+                                      "   [%s]" % self.note if self.note else "")
+
+
+def _sites(n):
+    return "%d site%s" % (n, "" if n == 1 else "s")
+
+
+_FLAG = {"imm8": "imm", "type": "type"}
+_HEXFLAG = ("op", "target", "imm32")
+
+
+def _fields_cmd(slot, fields, placeholders=()):
+    """The `fields` invocation that reaches one encoding, built from a candidate set.
+
+    A REFUSAL THAT NAMES NO ESCAPE HATCH tells a reader what is wrong and not what to do,
+    and the first refusal most readers meet is the published example's own fourth line. The
+    command is composed from the candidate the refusal is already printing, so it cannot
+    drift from it; `placeholders` are the flags whose values the rendering does not carry,
+    and they are printed in angle brackets rather than filled with a default.
+    """
+    out = ["fields", "--slot", slot]
+    for name in ("type", "op", "rd", "ra", "rb", "imm8", "width", "cond", "b24", "ind",
+                 "target", "b7_22", "b0", "imm32"):
+        flag = "--" + _FLAG.get(name, name)
+        if flag in placeholders:
+            out += [flag, "<%s>" % name]
+        elif fields.get(name) is not None:
+            out += [flag, ("0x%x" if name in _HEXFLAG else "%d") % fields[name]]
+    return " ".join(out)
+
+
+def _advice(img, slot, text, cls, fields=None, cands=None):
+    """What to run instead, for the classes the field mode can express."""
+    if cls == "note-not-operand":
+        return ("no field-mode command follows from this line: the value is absent from it, "
+                "so `--imm` takes it only once the reader knows it")
+    if cls == "filler-unprinted":
+        op = LSU_FILLER_OP if slot == "LSU" else ALU_FILLER_OP
+        return "a filler word explicitly: %s" % _fields_cmd(
+            slot, {"op": op, "rd": 0, "ra": 0, "rb": 0, "width": 0})
+    if cls == "sr-operands-unprinted":
+        ph = (["--rb", "--width"] if text.split()[0].startswith("rdsr")
+              else (["--width"] if "rd=%" in text else ["--rd", "--width"]))
+        return ("%s -- the flags in angle brackets take the bits the line does not carry"
+                % _fields_cmd(slot, fields or {}, ph))
+    if cls == "ambiguous-key" and cands:
+        return "field mode reaches each candidate: %s" % "; ".join(
+            _fields_cmd(slot, c) for c in cands)
+    return ""
+
+
+def _op_pop(img):
+    """{(slot, opcode): sites}, so a candidate list leads with the common encoding."""
+    key = (id(img), "oppop")
+    t = _tbl(img)
+    if t is not None and key not in _SPREAD:
+        # The counts the opcode table already publishes beside each name. They order a
+        # refusal message and reach no emitted word.
+        _SPREAD[key] = {(k.split("/")[0], int(k.split("/")[1], 16)): (v or 0)
+                        for k, v in t["opcode_sites"].items()}
+    if key not in _SPREAD:
+        c = {}
+        for addr, o in sites(img):
+            if o.op is None:
+                continue
+            c[(o.slot, o.op)] = c.get((o.slot, o.op), 0) + 1
+        _SPREAD[key] = c
+    return _SPREAD[key]
+
+
+def classify(img, slot, text):
+    """The refusal class this rendering falls in, or None. A function of the TEXT.
+
+    An empty line has no class here: `assemble_text` refuses it as `incomplete-line` before
+    this is reached, and a public entry point that raises IndexError is the defect this
+    whole guard set exists for.
+    """
+    if not text.strip():
+        return None
+    tok = text.split()[0]
+    if tok in filler_tokens(img):
+        return "filler-unprinted"
+    if "<" in text:
+        return "note-not-operand"
+    if slot != "BRU" and re.search(r"\bsr\d+\b", text[len(tok):]):
+        return "sr-operands-unprinted"
+    return None
+
+
+def assemble_line(img, line, slot=None, template=None):
+    """One INPUT LINE: an optional slot prefix, then a rendering.
+
+    THE PREFIX IS STRIPPED HERE AND NOWHERE ELSE, so `check_degenerate` exercises the code
+    the CLI runs rather than a re-typed copy of this rule -- which is how the version that
+    split the prefix inside the argument loop went untested.
+    """
+    t = line.strip()
+    if not t:
+        raise Refused("incomplete-line", "the line is empty. " + SHAPE_HINT)
+    head = t.split()[0]
+    if head in SLOTS:
+        rest = t[len(head):].strip()
+        if not rest:
+            raise Refused("incomplete-line", "%s names a slot and no operation. %s"
+                          % (head, SHAPE_HINT))
+        slot, t = head, rest
+    return assemble_text(img, t, slot=slot, template=template)
+
+
+def assemble_text(img, text, slot=None, template=None):
+    """One operation from one rendered line, or raise Refused / ValueError."""
+    text = text.strip()
+    tok = text.split()[0] if text else ""
+    if not tok:
+        raise Refused("incomplete-line", "the line is empty. " + SHAPE_HINT)
+    if tok[0] in OPERAND_FIRST:
+        raise Refused("incomplete-line", "%s begins with an operand where the mnemonic "
+                      "belongs. %s" % (_q(text), SHAPE_HINT))
+    if slot is None:
+        slot = _infer_slot(img, text)
+    cls = classify(img, slot, text)
+    if cls == "sr-operands-unprinted":
+        # The fields come from the parse, so the suggested command carries the operands the
+        # line DOES name and leaves the rest in brackets.
+        f, _ = parse_op(slot, text, img, table=_parse_table(img))
+        raise Refused(cls, "%s. %s" % (_why(img, slot, text, cls),
+                                       _advice(img, slot, text, cls, fields=f)))
+    if cls:
+        raise Refused(cls, "%s. %s" % (_why(img, slot, text, cls),
+                                       _advice(img, slot, text, cls)))
+    if slot == "BRU":
+        return _assemble_bru(img, slot, text, template)
+    f, cands = parse_op(slot, text, img, table=_parse_table(img))
+    if len(cands) > 1:
+        pop = _op_pop(img)
+        ranked = sorted(cands, key=lambda c: (-pop.get((slot, c), 0), c))
+        raise Refused("ambiguous-key", "%s %s in %s admits %s. %s" % (
+            tok, _parse_shape(text), slot,
+            ", ".join("0x%03x (%s)" % (c, _sites(pop.get((slot, c), 0))) for c in ranked),
+            _advice(img, slot, text, "ambiguous-key",
+                    cands=[dict(f, op=c) for c in ranked])))
+    imm32 = f.pop("_imm32", None)
+    taddr, bundle, hdr = _template(img, slot, template, imm32 is not None,
+                                   template_text=text, template_fields=f,
+                                   template_imm32=imm32)
+    word = encode(slot, hdr, **f)
+    raw = _patch(img, taddr, bundle, slot, word, imm32)
+    tnote = getattr(img, "compose_note", "")
+    # The printed 32-bit constant is the BUNDLE's immediate word, not the operation's low
+    # byte, and the line holds nothing for bits 0-7. They are supplied as zero, which is
+    # what every long-immediate site in the default image carries -- a rule the gate
+    # re-checks, and `fields --imm` overrides where a reader wants something else.
+    note = "bits 0-7 of the operation word are supplied by rule" if imm32 is not None else ""
+    if tnote:
+        note = "%s; %s" % (note, tnote) if note else tnote
+    return Asm(slot, word, text, taddr, raw, cands, note=note)
+
+
+def _bru_defaultable(cands):
+    """True where the mnemonic leaves only the CONDITION open, so a default is a condition and
+    not a different instruction.
+
+    `type` and `ind` are the two fields that change what the branch IS -- the branch type, and
+    direct against indirect, which also changes which other fields exist. Where every candidate
+    agrees on both, what is left is the condition bits the renderer drops: type 4 prints `br`
+    for every even `cond` and `call` for every odd one, and the lowest is the vendor's own
+    choice at both. Where they disagree the line has not said which instruction it wants --
+    `ret` admits 128 field sets across both forms and its lowest is the all-zero word, a branch
+    to offset 0 -- so it is refused with the candidates named.
+    """
+    fixed = [{k: v for k, v in c if k in ("type", "ind")} for c in cands]
+    return all(f == fixed[0] for f in fixed)
+
+
+def _assemble_bru(img, slot, text, template):
+    tok = text.split()[0]
+    given = _bru_text_fields(img, tok, text)
+    key = (tok, _parse_shape(text))
+    cands = bru_map(img).get(key)
+    if not cands:
+        lost = _BRU_LOST.get(id(img), {}).get(key)
+        if lost:
+            raise ValueError("%d sites render %s %s and this grammar cannot key them: %s"
+                             % (lost[1], key[0], key[1] or "with no operand", lost[0]))
+        raise ValueError("no live site renders %s in BRU. %s" % (_q(text), SHAPE_HINT))
+    if len(cands) > 1 and _tbl(img) is not None and _bru_defaultable(cands):
+        # A BRANCH CARRIES NO OPCODE, so its mnemonic stands for a (type, cond, b24, ind)
+        # combination and the renderer drops part of it. The image-backed path refuses here
+        # because its candidates are the values the vendor's own branches carried and it has
+        # no basis for choosing among them. The composed path has one -- the lowest field
+        # values, the vendor's most-used set at 76 of the 77 keys both hold -- so it emits
+        # and says on the line what it chose and what else the mnemonic admits.
+        chosen = cands[0]
+        f = dict(given)
+        f.update(dict(chosen))
+        btype = f.pop("type")
+        _, bundle, _ = _template(img, "BRU", template, False)
+        word = encode("BRU", btype, **f)
+        return Asm("BRU", word, text, None, _patch(img, None, bundle, "BRU", word, None),
+                   cands, note="%s by rule; %s also render %s"
+                   % (",".join("%s=%d" % q for q in chosen), len(cands) - 1, tok))
+    if len(cands) > 1:
+        pop = _BRU_POP.get(id(img), {}).get(key, {})
+        ranked = sorted(cands, key=lambda c: (-pop.get(c, 0), c))
+        raise Refused("ambiguous-key", "%s %s in BRU admits %d field sets: %s. %s" % (
+            tok, key[1] or "with no operand", len(cands),
+            " / ".join("%s (%s)" % (",".join("%s=%d" % q for q in c), _sites(pop.get(c, 0)))
+                       for c in ranked),
+            _advice(img, "BRU", text, "ambiguous-key",
+                    cands=[dict(given, **dict(c)) for c in ranked])))
+    f = dict(given)
+    f.update(dict(cands[0]))
+    btype = f.pop("type")
+    taddr, bundle, _ = _template(img, "BRU", template, False)
+    word = encode("BRU", btype, **f)
+    raw = _patch(img, taddr, bundle, "BRU", word, None)
+    return Asm("BRU", word, text, taddr, raw, cands)
+
+
+def _infer_slot(img, text):
+    """The slot a rendering came from, where the image settles it.
+
+    Where several slots render the same token and shape they almost always admit the same
+    opcode, so bits 0-28 do not depend on the choice and only the template does; the slot
+    used is printed. Where the opcode sets DISAGREE the line is refused as ambiguous: two
+    keys do, over 21 sites, `add.c` and `xor` in the `{lo8=0xNN}` form.
+    """
+    tok, shape = text.split()[0], _parse_shape(text)
+    if tok in filler_tokens(img):
+        return "LSU" if tok.endswith(".lsu") else "ALU0"
+    if (tok, shape) in bru_map(img):
+        return "BRU"
+    pm, hits = parse_map(img, _parse_table(img)), {}
+    for s in ("ALU0", "ALU1", "LSU"):
+        if (s, tok, shape) in pm:
+            hits[s] = tuple(pm[(s, tok, shape)])
+    if not hits:
+        raise ValueError("no live site renders %s in any slot. %s" % (_q(text), SHAPE_HINT))
+    if len(set(hits.values())) > 1:
+        raise Refused("ambiguous-key", "%s %s renders in %s with different opcodes (%s). "
+                      "`--slot` resolves it, and the field mode reaches either directly"
+                      % (tok, shape, "/".join(sorted(hits)),
+                         "; ".join("%s:%s" % (sl, [hex(x) for x in ops])
+                                   for sl, ops in sorted(hits.items()))))
+    return max(hits, key=lambda s: _slot_pop(img).get((s, tok, shape), 0))
+
+
+_POP = {}
+
+
+def _slot_pop(img):
+    key = id(img)
+    if _tbl(img) is not None:
+        # A tie-break between slots that render the same token with the same opcodes, where
+        # bits 0-28 do not depend on the choice. With no image there is no site count, so
+        # the order is `_infer_slot`'s own and the composed word is the same either way.
+        return {}
+    if key not in _POP:
+        c = {}
+        for a in img.order:
+            for o in img.bundles[a].ops:
+                if o.op is None or o.is_nop:
+                    continue
+                t = img.fmt_op(o).strip()
+                k = (o.slot, t.split()[0], _parse_shape(t))
+                c[k] = c.get(k, 0) + 1
+        _POP[key] = c
+    return _POP[key]
+
+
+def _why(img, slot, text, cls):
+    """What the refusal costs this particular line, in the line's own terms."""
+    if cls == "sr-operands-unprinted":
+        return ("%s prints no %s field, and the image fills it with %d distinct values over "
+                "the sites that render this form"
+                % (text.split()[0], "low byte" if text.split()[0].startswith("rdsr") else "rd",
+                   _sr_spread(img, text.split()[0])))
+    if cls == "filler-unprinted":
+        return ("the image holds %d distinct filler words; an unused slot keeps the "
+                "template's own bytes, so this line is not needed" % _filler_spread(img))
+    if cls == "note-not-operand":
+        # `<` with no `>` is not a rendering this printer emits, and reading `.group(0)` off
+        # the failed match was the second traceback a reader could reach.
+        m = re.search(r"<[^>]*>", text)
+        return "%s is constant text" % (repr(m.group(0)) if m
+                                        else "the bracketed text in " + _q(text))
+    return text
+
+
+_SPREAD = {}
+
+
+def _sr_spread(img, tok):
+    """How many distinct values the image puts in the field this rendering drops.
+
+    One pass for every such token, because a pass per token is a pass per refusal.
+    """
+    key = (id(img), "sr")
+    if key not in _SPREAD:
+        acc = {}
+        for addr, o in sites(img):
+            if o.op is None or o.is_nop or o.slot == "BRU":
+                continue
+            t = img.fmt_op(o).strip()
+            name = t.split()[0]
+            if not re.search(r"\bsr\d+\b", t[len(name):]):
+                continue
+            acc.setdefault(name, set()).add(
+                o.word & 0xFF if name.startswith("rdsr") else o.rd)
+        _SPREAD[key] = {k: len(v) for k, v in acc.items()}
+    return _SPREAD[key].get(tok, 0)
+
+
+def _filler_spread(img):
+    key = (id(img), "filler")
+    if key not in _SPREAD:
+        _SPREAD[key] = len({(o.slot, o.word) for a in img.order
+                            for o in img.bundles[a].ops if o.is_nop})
+    return _SPREAD[key]
+
+
+def _template(img, slot, template, imm32, template_text=None, template_fields=None,
+              template_imm32=None):
+    """(address, bytes, bits 29-31 for this slot) of the template a word is built into."""
+    if _tbl(img) is not None:
+        if template is not None:
+            raise ValueError("--template names a bundle of an image and none was supplied")
+        raw, hdr = _compose_bundle(img, slot, imm32, text=template_text,
+                                   fields=template_fields, imm32_value=template_imm32)
+        return None, raw, hdr
+    if template is None:
+        addr, _ = discover_template(img, slot, imm32)
+    else:
+        addr = template
+        if addr not in img.bundles:
+            raise ValueError("0x%06x is not a decoded bundle" % addr)
+        if img.bundles[addr].slot(slot) is None:
+            raise ValueError("the bundle at 0x%06x has no %s slot" % (addr, slot))
+    raw = bundle_bytes(img, addr)
+    off = slot_offsets(img)[layout(img.bundles[addr])][slot]
+    hdr = struct.unpack_from("<I", raw, off)[0] >> 29
+    return addr, raw, hdr
+
+
+def _patch(img, taddr, raw, slot, word, imm32=None):
+    """The template's bytes with one slot's word replaced. Every other byte is the
+    template's own, which is what keeps a composed bundle's header byte-sourced."""
+    if _tbl(img) is not None:
+        row = img.compose_layout[slot]
+        out = bytearray(raw)
+        struct.pack_into("<I", out, row["slots"][slot], word & 0xFFFFFFFF)
+        if imm32 is not None:
+            if row["imm32_offset"] is None:
+                raise ValueError("the composed %s bundle carries no imm32 word" % slot)
+            struct.pack_into("<I", out, row["imm32_offset"], imm32 & 0xFFFFFFFF)
+        return bytes(out)
+    b = img.bundles[taddr]
+    out = bytearray(raw)
+    struct.pack_into("<I", out, slot_offsets(img)[layout(b)][slot], word & 0xFFFFFFFF)
+    if imm32 is not None:
+        if b.imm32 is None:
+            raise ValueError("the template at 0x%06x carries no imm32 word" % taddr)
+        # THE IMM32 WORD IS THE ONE THE DECODER GAVE NO SLOT. Finding it by matching the
+        # value fails where another word of the bundle happens to equal it, which 0x11de50
+        # of the 4.4.1 image does.
+        off = set(slot_offsets(img)[layout(b)].values())
+        iw = [4 * k for k in range(b.size // 4) if 4 * k not in off]
+        if len(iw) != 1:
+            raise ValueError("bundle 0x%06x has %d words outside its slots, so its imm32 "
+                             "word is not identifiable" % (taddr, len(iw)))
+        struct.pack_into("<I", out, iw[0], imm32 & 0xFFFFFFFF)
+    return bytes(out)
+
+
+def assemble_fields(img, slot, template=None, hdr=None, **f):
+    """The escape hatch: fields straight through `encode`, which refuses a bad one."""
+    f = {k: v for k, v in f.items() if v is not None}
+    imm32 = f.pop("imm32", None)
+    taddr, raw, thdr = _template(img, slot, template, imm32 is not None)
+    word = encode(slot, thdr if hdr is None else hdr, **f)
+    note = ""
+    if hdr is not None:
+        note = ("the branch type given on the command line" if slot == "BRU"
+                else "bits 29-31 given on the command line, not byte-sourced")
+    o = Op(0, slot, word)
+    o.imm32 = imm32
+    return Asm(slot, word, img.fmt_op(o).strip(), taddr,
+               _patch(img, taddr, raw, slot, word, imm32), note=note)
+
+
+# ---------------------------------------------------------------- the gate
+
+def sites(img):
+    """Every operation slot the decoder produced, in address order."""
+    for addr in img.order:
+        for o in img.bundles[addr].ops:
+            yield addr, o
+
+
+def is_live(o):
+    """True for an operation with an opcode that is not filler -- the 132,490-site corpus the
+    repo's earlier text-to-word figure was measured over, so the two rates are comparable."""
+    return o.op is not None and not o.is_nop
+
+
+def roundtrip(img, corpus, expect_slots=None, expect_bundles=None, perturb=None):
+    """Render every operation, assemble that text back, and require the same word.
+
+    Returns (complaints, census, census over live operations, slots seen, offending rows). A
+    site either comes back bit-identical or is refused with a named class; a site that
+    assembles to a DIFFERENT word is counted under WRONG and fails, because that is the
+    outcome that plants bad bytes on a part.
+
+    Bits 29-31 come from the template, which here is the site's own bundle, so they are
+    copied and the comparison is over bits 0-28 plus the assertion that the rest of the
+    bundle is untouched. `header_census` reports what a FIXED template would cost instead.
+    """
+    census, live_census, rows, bad = {}, {}, [], []
+    n = 0
+
+    def tally(kind, o):
+        census[kind] = census.get(kind, 0) + 1
+        if is_live(o):
+            live_census[kind] = live_census.get(kind, 0) + 1
+
+    for addr, o in corpus:
+        n += 1
+        text = img.fmt_op(o).strip()
+        want = o.word
+        if perturb and (addr, o.slot) == perturb[0]:
+            want ^= perturb[1]
+        try:
+            r = assemble_text(img, text, slot=o.slot, template=addr)
+        except Refused as e:
+            tally(e.cls, o)
+            continue
+        except ValueError as e:
+            tally("unparsed", o)
+            rows.append((addr, o.slot, o.word, text, str(e)[:88]))
+            continue
+        if r.word != want:
+            tally("WRONG", o)
+            rows.append((addr, o.slot, want, text, "assembled %08x" % r.word))
+            continue
+        if r.bundle != bundle_bytes(img, addr):
+            tally("bundle differs", o)
+            rows.append((addr, o.slot, o.word, text, "the other slots moved"))
+            continue
+        back = Op(addr, o.slot, r.word)
+        back.imm32 = o.imm32
+        if img.fmt_op(back).strip() != text:
+            tally("re-renders differently", o)
+            rows.append((addr, o.slot, o.word, text, img.fmt_op(back).strip()))
+            continue
+        tally("exact", o)
+
+    if expect_slots is not None and n != expect_slots:
+        bad.append("the comparison ran over %d operation slots, not the %d asserted -- a run "
+                   "that compares nothing must not report success" % (n, expect_slots))
+    if expect_bundles is not None and len(img.order) != expect_bundles:
+        bad.append("the image decodes to %d bundles, not the %d asserted"
+                   % (len(img.order), expect_bundles))
+    for k in sorted(census):
+        if k not in REFUSAL and k != "exact":
+            bad.append("%d operations came back as %s, which is neither exact nor a named "
+                       "refusal" % (census[k], k))
+    if sum(census.values()) != n:
+        bad.append("the census sums to %d over %d slots" % (sum(census.values()), n))
+    return bad, census, live_census, n, rows
+
+
+def describe(asm, out=sys.stdout):
+    """Print the composed bundle as a DECODE of its own bytes.
+
+    A reader checking two hex words has no way to see which bundle they are, and the composer's
+    own intent is the wrong thing to print: what matters is what a decoder makes of the bytes.
+    So the words go back through `Image._decode` and the slots, the type, both commit bits and
+    the filler come out of that -- the same route `cms-dis` would take on the same bytes.
+    """
+    raw = asm.bundle
+    tmp = os.path.join(os.environ.get("TMPDIR", "/tmp"), "_asm_bundle_%d.bin" % os.getpid())
+    with open(tmp, "wb") as fh:
+        fh.write(raw)
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        img = Image(tmp, code_start=0, data_start=len(raw))
+    for line in buf.getvalue().splitlines():
+        if os.path.basename(tmp) not in line:
+            print(line, file=sys.stderr)
+    if 0 not in img.bundles:
+        print("  the composed bytes do not decode as a bundle", file=out)
+        return
+    b = img.bundles[0]
+    print("  bundle   type %d, %d bytes, molecule bit 63 %d%s"
+          % (b.type, b.size, b.commit,
+             ", bit 127 %d" % b.commit2 if b.type == 0 else ""), file=out)
+    print("  carrier  %s, bits 29-31 = (%d << 2) | %d = %d"
+          % (HEADER_CARRIER[b.type], b.commit, b.type, (b.commit << 2) | b.type), file=out)
+    for o in b.ops:
+        role = ("the operation" if o.slot == asm.slot else
+                "filler" if o.is_nop else "beside it")
+        print("  %-5s    %08x  %-28s %s"
+              % (o.slot, o.word, img.fmt_op(o).strip(), role), file=out)
+    if b.imm32 is not None:
+        print("  imm32    %08x" % b.imm32, file=out)
+
+
+def names(img, out=sys.stdout, pattern=None):
+    """What the composed path accepts, from the shipped tables and with no image.
+
+    `mnemonics` answers a different question and needs an image for it: which of the
+    disassembler's names a reader can type, joined to a census of where each one occurs. This
+    one is the reader's own question with no firmware in hand -- which (slot, token, shape) keys
+    the tables hold, and for each whether the key determines ONE operation or admits several and
+    is therefore refused. A token absent here cannot be typed at all; a token present with every
+    key ambiguous needs `fields`.
+    """
+    t = _tbl(img)
+    if t is None:
+        raise ValueError("`names` reports on the shipped tables; drop --image to read them")
+    rows = {}
+    for key, ops in t["parse"].items():
+        slot, tok, shape = key.split("|", 2)
+        rows.setdefault(tok, []).append((slot, shape, len(ops), ops))
+    for key, cands in t["bru"].items():
+        tok, shape = key.split("|", 1)
+        # A BRU KEY ADMITTING SEVERAL IS NOT THE SAME AS A REFUSED ONE. Where every candidate
+        # agrees on `type` and `ind` the composed path emits the lowest and says so on the line,
+        # so a count alone would report `br` and `call` as unusable when they assemble.
+        tup = [tuple((n, v) for n, v in c) for c in cands]
+        rows.setdefault(tok, []).append(
+            ("BRU", shape, 1 if (len(cands) == 1 or _bru_defaultable(tup)) else len(cands),
+             None if len(cands) == 1 or _bru_defaultable(tup) else cands))
+    if pattern:
+        rx = re.compile(pattern)
+        rows = {k: v for k, v in rows.items() if rx.search(k)}
+    det = amb = 0
+    for tok in sorted(rows):
+        forms = sorted(rows[tok])
+        mark = []
+        for slot, shape, n, ops in forms:
+            if n == 1:
+                det += 1
+                mark.append("%s %s" % (slot, shape or "(no operand)"))
+            else:
+                amb += 1
+                mark.append("%s %s [%d operations share this rendering, refused]"
+                            % (slot, shape or "(no operand)", n))
+        print("  %-16s %s" % (tok, "; ".join(mark)), file=out)
+    print("\n%d token(s), %d key(s) this path assembles and %d refused because several "
+          "operations share the rendering" % (len(rows), det, amb), file=out)
+    print("a token absent from this list cannot be typed; `fields --slot S --op N ...` reaches "
+          "an encoding no text names", file=out)
+    return 0
+
+
+def compare(img, out=sys.stdout, limit=12):
+    """Every live rendering assembled BOTH ways, and the two words compared.
+
+    This is the gate on the image-free path: the composed tables have to reach the same
+    operation word as the template path for every operation the image holds, or a reader
+    without firmware is getting different bytes from a reader with it. The OPERATION word is
+    what must match -- the bundle around it differs by construction, because the template path
+    keeps a real bundle's other slots and the composed path builds filler from the table.
+
+    Four outcomes, each counted: the same word, a DIFFERENT word, refused by both, and refused
+    by one. The third is agreement. The fourth is the cost of enumerating the candidate sets
+    instead of censusing an image, and the rows are printed so the trade is visible.
+    """
+    comp = composer()
+    same = diff = both_ref = one_ref = 0
+    rows, masks, img_ref = [], {}, 0
+    for addr, o in sites(img):
+        if not is_live(o):
+            continue
+        text = img.fmt_op(o).strip()
+        try:
+            a = assemble_text(img, text, slot=o.slot).word
+        except (Refused, ValueError) as e:
+            a = e
+        try:
+            b = assemble_text(comp, text, slot=o.slot).word
+        except (Refused, ValueError) as e:
+            b = e
+        ai, bi = isinstance(a, Exception), isinstance(b, Exception)
+        if ai and bi:
+            both_ref += 1
+        elif ai or bi:
+            one_ref += 1
+            img_ref += 1 if ai else 0
+            if len(rows) < limit:
+                rows.append(("image refused" if ai else "composed refused", o.slot, text,
+                             "%08x" % (b if ai else a)))
+        elif a == b:
+            same += 1
+        else:
+            diff += 1
+            masks[a ^ b] = masks.get(a ^ b, 0) + 1
+            if len(rows) < limit:
+                rows.append(("DIFFERENT", o.slot, text, "%08x vs %08x" % (a, b)))
+    tot = same + diff + both_ref + one_ref
+    print("live renderings compared: %d" % tot, file=out)
+    print("  identical operation word : %d" % same, file=out)
+    print("  different word           : %d" % diff, file=out)
+    print("  refused by both paths    : %d" % both_ref, file=out)
+    print("  refused by one path only : %d" % one_ref, file=out)
+    # WHICH BITS DIFFER IS THE WHOLE QUESTION. A difference confined to a header bit is a
+    # default landing on a carrier slot; a difference in bits 0-28 would be an operand encoded
+    # two ways, which is the failure this gate exists to catch.
+    for m, n in sorted(masks.items(), key=lambda kv: -kv[1]):
+        print("  bits differing %#010x (%s): %d renderings"
+              % (m, "header only" if not m & 0x1FFFFFFF else "OPERAND BITS", n), file=out)
+    print("  of those, the image path refused and the composed one emitted: %d" % img_ref,
+          file=out)
+    for kind, slot, text, note in rows:
+        print("    %-16s %-5s %-40s %s" % (kind, slot, text[:40], note), file=out)
+    return 1 if any(m & 0x1FFFFFFF for m in masks) else 0
+
+
+def header_census(img):
+    """What bits 29-31 cost a reader who holds ONE template per slot.
+
+    At the slot `HEADER_CARRIER` names they are the bundle's own `(commit << 2) | type`; at
+    every other slot they are a live operation field. The text carries neither, so this is
+    the part of a word a composed bundle takes from its template, and the figure says how
+    often a single discovered template already holds the right three bits.
+    """
+    carrier = fixed = total = 0
+    tmpl = {}
+    for slot in SLOTS:
+        try:
+            addr, _ = discover_template(img, slot, False)
+        except ValueError:
+            continue
+        raw = bundle_bytes(img, addr)
+        off = slot_offsets(img)[layout(img.bundles[addr])][slot]
+        tmpl[slot] = struct.unpack_from("<I", raw, off)[0] >> 29
+    for addr, o in sites(img):
+        if o.slot == "BRU":
+            continue
+        total += 1
+        if carries_bundle_header(img.bundles[addr], o):
+            carrier += 1
+        if tmpl.get(o.slot) == o.type:
+            fixed += 1
+    return carrier, fixed, total
+
+
+GATE_EXPECT = {"4.4.03": (230877, 101723), "4.5.2": (237991, 105043)}
+# WHAT THE ROUND TRIP ASSERTS IS PER BUILD, and a default pinned to one of them fails on the
+# others. 4.4.03's figures were the defaults, so `gate` on a 4.5.2 image reported
+# `GATE FAILED: the comparison ran over 237991 operation slots, not the 230877 asserted` -- a
+# true statement about the wrong build, and the first thing a reader following the assembler
+# chapter with the image a Blue Coat SG210 runs would have seen. An image whose build is not
+# in the table asserts nothing and says so, because a figure nobody measured is not a gate.
+
+
+def gate(img, out=sys.stdout, expect_slots=None, expect_bundles=None, force=None):
+    if force == "refuse":
+        return _force_refuse(img, out)
+    corpus = [] if force == "empty" else list(sites(img))
+    perturb = None
+    if force == "perturb":
+        addr, o = next((a, x) for a, x in corpus if is_live(x) and x.slot != "BRU")
+        perturb = ((addr, o.slot), 1 << 4)
+        print("-- forced failure (a): the expected word at 0x%06x %s is perturbed from "
+              "%08x to %08x" % (addr, o.slot, o.word, o.word ^ perturb[1]), file=out)
+    if force == "empty":
+        print("-- forced failure (c): the comparison is handed zero operations", file=out)
+    if expect_slots is None and expect_bundles is None:
+        expect_slots, expect_bundles = GATE_EXPECT.get(img.build, (None, None))
+        if expect_slots is None:
+            print("cms-asm gate: build %s is not in GATE_EXPECT, so the slot and bundle counts "
+                  "below are reported and not asserted" % img.build, file=out)
+    bad, census, live, n, rows = roundtrip(img, corpus, expect_slots, expect_bundles, perturb)
+    rc = _verdict(img, bad, census, live, n, rows, out, force)
+    if force:
+        return rc
+    for p in _selftests(img, corpus, expect_slots, expect_bundles):
+        print("GATE SELFTEST FAILED: %s" % p, file=out)
+        rc = 1
+    if rc == 0:
+        print("   forced failures: a perturbed expectation fails the comparison, a refusing "
+              "class refuses, an empty comparison fails, and all %d degenerate inputs "
+              "refuse" % N_DEGENERATE, file=out)
+    return rc
+
+
+def _selftests(img, corpus, expect_slots, expect_bundles):
+    """The three forced failures, run INSIDE the gate by calling the same functions the gate
+    calls, so the gate cannot report success while the comparison is dead."""
+    out = []
+    addr, o = next((a, x) for a, x in corpus if is_live(x) and x.slot != "BRU")
+    bad, census, _, _, _ = roundtrip(img, [(addr, o)], None, None, ((addr, o.slot), 1 << 4))
+    if not bad or census.get("WRONG") != 1:
+        out.append("(a) a perturbed expected word did not fail the comparison")
+    # The same probe on bit 29, so the comparison is shown to cover the three bits a
+    # template supplies and not only the operand bits.
+    bad, census, _, _, _ = roundtrip(img, [(addr, o)], None, None,
+                                     ((addr, o.slot), 1 << 29))
+    if not bad or census.get("WRONG") != 1:
+        out.append("(a) a perturbed header bit did not fail the comparison")
+    bad, _, _, _, _ = roundtrip(img, [], expect_slots, expect_bundles)
+    if not bad:
+        out.append("(c) comparing zero operations did not fail")
+    for b in check_degenerate(img, out=io.StringIO()):
+        out.append("(d) degenerate input: %s" % b)
+    try:
+        assemble_text(img, "rdsr       %r41,sr58", slot="ALU1")
+        out.append("(b) a refusing class emitted a word")
+    except Refused:
+        pass
+    return out
+
+
+def _force_refuse(img, out):
+    """Forced failure (b): one line from each refusing class must refuse."""
+    print("-- forced failure (b): one rendering from each refusing class", file=out)
+    emitted = 0
+    for text, slot in (("rdsr       %r41,sr58", "ALU1"),
+                       ("nop", "ALU0"),
+                       ("sel.c3     %r35,%r39,%r35", "ALU1"),
+                       ("br         0x114700", "BRU"),
+                       ("111111111  %zero,%sink,<imm32 unavailable in ALU1>", "ALU1")):
+        try:
+            r = assemble_text(img, text, slot=slot)
+            print("   EMITTED %08x for %-44r the refusal did not fire" % (r.word, text),
+                  file=out)
+            emitted += 1
+        except Refused as e:
+            print("   refused %-46r %s" % (text, e.cls), file=out)
+            print("           %s" % e.detail, file=out)
+    print("   %s" % ("every class refused, so this probe exits 0; a class that emitted a "
+                     "word would exit 1" if not emitted
+                     else "%d LINES EMITTED A WORD" % emitted), file=out)
+    return 1 if emitted else 0
+
+
+def _verdict(img, bad, census, live, n, rows, out, force=None):
+    print("cms-asm gate: %d operation slots in %d bundles, build %s"
+          % (n, len(img.order), img.build), file=out)
+    order = ["exact"] + sorted(REFUSAL)
+    order += [k for k in sorted(census) if k not in order]
+    for k in order:
+        if census.get(k):
+            print("   %-24s %7d   live %7d" % (k, census[k], live.get(k, 0)), file=out)
+    if n:
+        nlive = sum(live.values())
+        print("   exact over all %d slots        %6.2f%%"
+              % (n, 100.0 * census.get("exact", 0) / n), file=out)
+        if nlive:
+            print("   exact over %d live operations %6.2f%%"
+                  % (nlive, 100.0 * live.get("exact", 0) / nlive), file=out)
+    if not force:
+        carrier, fixed, total = header_census(img)
+        print("   bits 29-31: the bundle's own header at %d of %d ALU/LSU slots and a live "
+              "operation field at %d;" % (carrier, total, total - carrier), file=out)
+        print("               one discovered template per slot already holds them at %d "
+              "(%.1f%%)" % (fixed, 100.0 * fixed / total), file=out)
+        print("               in the BRU slot they are the branch type, and they come from "
+              "the text's own candidate set", file=out)
+    if rows:
+        print("   address  slot expected  rendering", file=out)
+    for row in rows[:12]:
+        print("   0x%06x %-4s %08x  %-38s %s" % row, file=out)
+    for b in bad:
+        print("GATE FAILED: %s" % b, file=out)
+    return 1 if bad else 0
+
+
+# ---------------------------------------------------------------- degenerate input
+
+# THE FIRST ARGV SHAPE ANYONE TYPED WAS A TRACEBACK, so the list is the shapes rather than
+# the one case. Every entry must come back on the refusal path; `N_DEGENERATE` is asserted so
+# the list cannot silently shrink, and each one goes through `assemble_line`, the same
+# function the CLI calls.
+DEGENERATE = (
+    ("empty", "", None),
+    ("whitespace", "   \t ", None),
+    ("slot-only", "ALU1", None),
+    ("slot-only-spaced", "ALU1 ", None),
+    ("slot-only-lsu", "LSU", None),
+    ("operand-first", "%r34,%zero,5", None),
+    ("bracket-first", "[%r42],%r41", None),
+    ("comma-only", ",", None),
+    ("percent-only", "%", None),
+    ("trailing-comma", "ori %r34,%zero,", None),
+    ("comma-on-mnemonic", "ori,", None),
+    ("not-a-slot-prefix", "XYZ ori %r34,%zero,5", None),
+    ("long-token", "a" * 20000, None),
+    ("unclosed-angle", "abc <def", "ALU1"),
+    ("angle-only", "<", "ALU1"),
+    ("bru-no-target", "br", "BRU"),
+    ("register-out-of-range", "ret %r99", "BRU"),
+    ("bad-hex-target", "br.eq 0xZZZ", "BRU"),
+    ("control-char", "ori \x01", None),
+    ("module-out-of-range", "br.m 0x1   ; module 999, relative", "BRU"),
+    ("filler-in-wrong-slot", "nop.lsu", "ALU1"),
+)
+N_DEGENERATE = 21
+_MAXMSG = 400
+
+
+# EVERY DEGENERATE SOURCE MUST REFUSE, NOT TRACE. A source with no `.org` reached `pc += ...` with
+# `pc` still None and came back as a TypeError, which is the one output a reader cannot act on.
+SRC_DEGENERATE = (
+    ("empty", ""),
+    ("whitespace", "   \n\t\n"),
+    ("no-org", "        ALU1  or %r1,%r2,%r3\n        ALU0  nop.2 %r0,%r0,%r0\n        ;;\n"),
+    ("org-only", ".org 0x1000\n"),
+    ("name-not-in-table",
+     ".org 0x1000\n        ALU1  frobnicate %r1,%r2,%r3\n        ALU0  nop.2 %r0,%r0,%r0\n        ;;\n"),
+    ("slot-set-with-no-layout", ".org 0x1000\n        ALU1  or %r1,%r2,%r3\n        ;;\n"),
+    ("not-a-slot", ".org 0x1000\n        XYZ   or %r1,%r2,%r3\n        ;;\n"),
+    ("register-out-of-range",
+     ".org 0x1000\n        ALU1  or %r99,%r2,%r3\n        ALU0  nop.2 %r0,%r0,%r0\n        ;;\n"),
+    ("branch-with-no-target",
+     ".org 0x1000\n        BRU   br {t=0}\n        ALU0  nop.2 %r0,%r0,%r0\n        ;;\n"),
+    ("label-not-defined",
+     ".org 0x1000\n        BRU   br.eq nowhere {t=5}\n        ALU0  nop.2 %r0,%r0,%r0\n        ;;\n"),
+    ("opcode-out-of-range",
+     ".org 0x1000\n        ALU1  op %r1,%r2,%r3  {op=0xfff}\n        ALU0  nop.2 %r0,%r0,%r0\n        ;;\n"),
+    ("bad-hex-in-bytes", ".org 0x1000\n        .bytes zzzz\n"),
+)
+N_SRC_DEGENERATE = 12
+
+
+def src_degenerate(out=sys.stdout):
+    """Run every degenerate source through `build_source`; return the complaints."""
+    bad = []
+    assert len(SRC_DEGENERATE) == N_SRC_DEGENERATE, (
+        "the degenerate-source table holds %d entries and %d is asserted"
+        % (len(SRC_DEGENERATE), N_SRC_DEGENERATE))
+    for name, text in SRC_DEGENERATE:
+        try:
+            build_source(text)
+        except Refused as e:
+            print("   %-24s Refused %-20s" % (name, e.cls), file=out)
+            continue
+        except (ValueError, KeyError) as e:
+            print("   %-24s %-19s %s" % (name, type(e).__name__, str(e)[:70]), file=out)
+            continue
+        except Exception as e:
+            bad.append("%s came back as %s, which is a traceback and not a refusal: %s"
+                       % (name, type(e).__name__, str(e)[:120]))
+            continue
+        bad.append("%s ASSEMBLED, and every entry here must refuse" % name)
+    print("   %d degenerate sources, each refused or raised, none assembled"
+          % len(SRC_DEGENERATE), file=out)
+    for b in bad:
+        print("   FAIL  " + b, file=out)
+    return bad
+
+
+def check_degenerate(img, out=sys.stdout):
+    """Run every degenerate input through the parser; return the complaints.
+
+    A traceback exits non-zero, which is all a published tool is asked for, and it is the one
+    output a reader cannot act on. So the bar here is not the exit status: each input must
+    raise `Refused` or `ValueError` with a bounded message, and anything else is a defect.
+    """
+    bad = []
+    if len(DEGENERATE) != N_DEGENERATE:
+        bad.append("the list holds %d inputs, not the %d asserted -- it cannot shrink "
+                   "silently" % (len(DEGENERATE), N_DEGENERATE))
+    if len({d[0] for d in DEGENERATE}) != len(DEGENERATE):
+        bad.append("two inputs share a label, so a failure cannot be attributed")
+    for label, text, slot in DEGENERATE:
+        try:
+            r = assemble_line(img, text, slot=slot)
+            got = "emitted %08x" % r.word
+            bad.append("%s (%s) %s instead of refusing" % (label, _q(text), got))
+        except Refused as e:
+            got = "Refused %s" % e.cls
+        except ValueError as e:
+            got = "ValueError"
+            if not str(e).strip():
+                bad.append("%s raised a ValueError carrying no message" % label)
+            elif len(str(e)) > _MAXMSG:
+                bad.append("%s: the message runs %d characters, so the input is being "
+                           "quoted whole" % (label, len(str(e))))
+        except Exception as e:                     # the one thing this clause is for
+            got = type(e).__name__
+            bad.append("%s (%s) raised %s: %s -- a reader gets a traceback, not a refusal"
+                       % (label, _q(text), type(e).__name__, str(e)[:70]))
+        print("   %-22s %-18s %s" % (label, got, _q(text)), file=out)
+    # THE GUARD'S OWN GUARD. The operand-position check reads the first character, so a
+    # rendering that began with one would be refused as malformed. None does, and that is
+    # asserted here rather than argued in a comment.
+    first = {img.fmt_op(o).strip()[:1] for _, o in sites(img)}
+    clash = sorted(first & set(OPERAND_FIRST))
+    if clash:
+        bad.append("a rendering in this image begins with %s, so the operand-position check "
+                   "would refuse real text" % clash)
+    for b in bad:
+        print("DEGENERATE FAILED: %s" % b, file=out)
+    return bad
+
+
+def _force_degenerate(img, out=sys.stdout):
+    """Forced failure (d): remove one guard, confirm the clause names that input, restore it.
+
+    The guard removed is the slot-prefix one, in the shape this file shipped with, and it is
+    swapped in over `assemble_line` so the clause under test is the real clause.
+    """
+    global assemble_line
+    print("-- forced failure (d): the slot-prefix guard is removed from assemble_line",
+          file=out)
+    keep = assemble_line
+
+    def unguarded(img_, line, slot=None, template=None):
+        t = line.strip()
+        head = t.split()[0]
+        if head in SLOTS:
+            slot, t = t.split()[0], t.split(None, 1)[1].strip()
+        return assemble_text(img_, t, slot=slot, template=template)
+
+    assemble_line = unguarded
+    try:
+        bad = check_degenerate(img, out=out)
+    finally:
+        assemble_line = keep
+    named = [b for b in bad if b.startswith(("slot-only", "empty", "whitespace"))]
+    print("   the clause named %d of the inputs that guard covers: %s"
+          % (len(named), ", ".join(b.split(" ")[0] for b in named) or "NONE"), file=out)
+    rc = 0
+    if not any(b.startswith("slot-only ") for b in named):
+        print("   THE CLAUSE DID NOT NAME slot-only -- it is not testing this guard",
+              file=out)
+        rc = 1
+    rest = check_degenerate(img, out=io.StringIO())
+    print("   guard restored: %s" % ("every input refuses again" if not rest
+                                     else "STILL FAILING -- %s" % rest[0]), file=out)
+    rc = rc or (1 if rest else 0)
+    print("   %s" % ("the clause caught the removed guard, so this probe exits 0; a clause "
+                     "that missed it would exit 1" if not rc
+                     else "THIS PROBE FAILED"), file=out)
+    return rc
+
+
+# ---------------------------------------------------------------- CLI
+
+def _vdie(what, e):
+    print("%s: %s" % (what, e), file=sys.stderr)
+    return 2
+
+
+def _vrange(t):
+    """`LO-HI`, half-open, the spelling `cms-dis` already takes."""
+    lo, _, hi = t.partition("-")
+    if not hi:
+        raise ValueError("a range is LO-HI; got %r" % t)
+    return int(lo, 16), int(hi, 16)
+
+
+def _addr(s):
+    return int(s, 16) if s.lower().startswith("0x") else int(s, 0)
+
+
+def _open(a, need_image=False):
+    """The source a subcommand reads: the named image, or the composer.
+
+    TEXT MODE NO LONGER DEFAULTS TO A FIRMWARE IMAGE. `asm` and `fields` fall back to
+    `composer()`, whose tables carry the layouts, the candidate sets and the defaults; the
+    census subcommands take an image because what they report IS an image. Naming `--image`
+    restores the old behavior exactly, template and all.
+    """
+    if not a.image:
+        if need_image:
+            sys.stderr.write("cms-asm: %s reports on an image: name one with "
+                             "--image\n" % a.cmd)
+            raise SystemExit(2)
+        return composer()
+    if not os.path.exists(a.image):
+        sys.stderr.write("cms-asm: no image at %s\n" % a.image)
+        raise SystemExit(1)
+    known = BUILD_BOUNDS.get(identify_build(open(a.image, "rb").read()))
+    return Image(a.image, code_start=known[0] if known else None,
+                 data_start=known[1] if known else None)
+
+
+# ====================================================================== source form: emit / build
+# A PAYLOAD AS SOURCE, AND BACK. `emit` walks a decode and writes one line per slot; `build` reads
+# that back with NO IMAGE -- names come from the shipped opcode table, field positions from the
+# decoder's own tables, and the shape-to-offset map from SRC_LAYOUT below.
+#
+# WHY THE NAMES COME FROM THE TABLE AND NOT FROM THE RENDERER. `fmt_op` prints `nop` for both
+# 0x148 and 0x14b and `nop.lsu` for both 0x03b and 0x02c, so a line carrying its token does not
+# determine the opcode: resolving a printed name through the table lands on the wrong opcode at
+# 31.0% of 4.5.2's ALU/LSU slots. The table names those apart.
+#
+# WHY EVERY LINE IS CHECKED. `emit` assembles each line it is about to write and compares the word
+# against the one it came from, adding `{w=}`, `{op=}`, every field, or the raw word until it
+# matches. A field this format forgets is then a refusal at emit time instead of a wrong byte at
+# build time -- which is how `width=3` for a register-form operation was caught, wrong at 12,459 of
+# 4.5.2's 133,627 such operations and invisible in both released payloads.
+
+SRC_LAYOUT = {("ALU0",): (2, {"ALU0": 4}),
+              ("ALU0", "ALU1"): (2, {"ALU1": 0, "ALU0": 4}),
+              ("ALU0", "BRU"): (3, {"BRU": 0, "ALU0": 4}),
+              ("LSU", "ALU1"): (1, {"ALU1": 0, "LSU": 4}),
+              ("LSU", "ALU1", "ALU0"): (0, {"ALU0": 4, "ALU1": 8, "LSU": 12}),
+              ("LSU", "ALU1", "ALU0", "BRU"): (0, {"BRU": 0, "ALU0": 4, "ALU1": 8, "LSU": 12})}
+SRC_CARRIER = {0: "ALU0", 1: "LSU", 2: "ALU0", 3: "ALU0"}
+SRC_ORDER = ["LSU", "ALU1", "ALU0", "BRU"]
+SRC_BRU = {"br": 0, "call": 1}
+_SRC_BRU_COND = {}
+
+
+def _src_bru_cond(name):
+    """The condition field a branch spelling names.
+
+    `br` and `call` spell bit 0 of a field that is not a condition on the types whose field no bit
+    above bit 0 gates; every other spelling is `br.` and one of the sixteen condition names, taken
+    from the database rather than held as a second copy of it.
+    """
+    if name in SRC_BRU:
+        return SRC_BRU[name]
+    if not _SRC_BRU_COND:
+        _SRC_BRU_COND.update({"br." + c: i for i, c in enumerate(BR_COND)})
+    return _SRC_BRU_COND.get(name)
+_OPTAB = {}
+
+
+def opcode_table(path=None):
+    """{(slot, opcode): (name, form)} and {(slot, name): [(opcode, form)]} from the shipped table.
+
+    The table is `data/isa-opcodes.json`, which ships beside the published tool, so a
+    reader needs no firmware image. `TM_OPCODES` overrides the path.
+    """
+    key = path or os.environ.get("TM_OPCODES") or "default"
+    if key in _OPTAB:
+        return _OPTAB[key]
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [path] if path else []
+    cands += [os.environ.get("TM_OPCODES")] if os.environ.get("TM_OPCODES") else []
+    cands += [os.path.join(here, "..", "data", "isa-opcodes.json"),
+              os.path.join(here, "..", "release", "data", "isa-opcodes.json"),
+              os.path.join(here, "..", "analysis", "isa-opcodes.json")]
+    for c in cands:
+        if c and os.path.exists(c):
+            raw = json.load(open(c))
+            break
+    else:
+        raise ValueError("no opcode table found; set TM_OPCODES to data/isa-opcodes.json")
+    byop, byname = {}, {}
+    for k, v in raw.items():
+        for slot, sv in v["slots"].items():
+            if sv.get("name"):
+                byop[(slot, int(k, 16))] = (sv["name"], v["form"])
+                byname.setdefault((slot, sv["name"]), []).append((int(k, 16), v["form"]))
+            for a in (sv.get("alt") or []):
+                byname.setdefault((slot, a["name"]), []).append((int(k, 16), v["form"]))
+    _OPTAB[key] = (byop, byname)
+    return _OPTAB[key]
+
+
+def src_layout(slots):
+    key = tuple(sorted(slots, key=SRC_ORDER.index))
+    for k in SRC_LAYOUT:
+        if tuple(sorted(k, key=SRC_ORDER.index)) == key:
+            return SRC_LAYOUT[k]
+    raise ValueError("no layout carries the slots %s" % (sorted(slots),))
+
+
+def _vreg(n):
+    return {63: "%zero", 62: "%sink"}.get(n, "%%r%d" % n)
+
+
+def _vunreg(t):
+    t = t.strip()
+    if t == "%zero":
+        return 63
+    if t == "%sink":
+        return 62
+    m = re.fullmatch(r"%r(\d+)", t)
+    if not m:
+        raise ValueError("not a register: %r" % t)
+    return int(m.group(1))
+
+
+def _src_operands(o, form):
+    if o.slot == "LSU":
+        sel = ((o.rb or 0) << 3) | ((o.width or 0) & 7)
+        nm = opcode_table()[0].get((o.slot, o.op), ("", ""))[0]
+        if nm.startswith("st") or nm.startswith("sti"):
+            return "[%s],%s  ; sel=%d" % (_vreg(o.ra), _vreg(o.rd), sel)
+        return "%s,[%s]  ; sel=%d" % (_vreg(o.rd), _vreg(o.ra), sel)
+    if form == "immediate":
+        v = o.imm8 - 256 if (o.imm8 or 0) > 127 else (o.imm8 or 0)
+        return "%s,%s,%d" % (_vreg(o.rd), _vreg(o.ra), v)
+    if form == "no-register-operand":
+        return ""
+    return "%s,%s,%s" % (_vreg(o.rd), _vreg(o.ra), _vreg(o.rb))
+
+
+def _src_shape(text):
+    t = text.split(";")[0].strip()
+    if not t:
+        return "no-register-operand"
+    p = [x.strip() for x in t.split(",")]
+    if len(p) == 2 and all(x.startswith("%") for x in p):
+        return "long"
+    return "register" if p[-1].startswith(("%", "[")) else "immediate"
+
+
+def _src_resolve(slot, name, text):
+    c = opcode_table()[1].get((slot, name), [])
+    if not c:
+        return None
+    if len(c) == 1:
+        return c[0][0]
+    want = _src_shape(text)
+    hit = [o for o, f in c if f == want or (want == "long" and f == "immediate")]
+    return hit[0] if len(hit) == 1 else None
+
+
+def _src_explicit(rest, op):
+    """The full-field form: every operand field on the line and nothing implied."""
+    def tag(k):
+        m = re.search(r"\{%s=(0x[0-9a-f]+|\d+)\}" % k, rest)
+        return int(m.group(1), 0) if m else None
+    rd, ra = tag("rd"), tag("ra")
+    if rd is None or ra is None:
+        return None
+    imm = tag("imm")
+    if imm is not None:
+        return dict(op=op, rd=rd, ra=ra, imm8=imm)
+    rb, w = tag("rb"), tag("w")
+    if rb is None or w is None:
+        return None
+    return dict(op=op, rd=rd, ra=ra, rb=rb, width=w)
+
+
+def _src_fields(slot, text, op):
+    t = text.split(";")[0].strip()
+    m = re.search(r"sel=(\d+)", text)
+    # THE DUMP IS NOT OPTIONAL ON A STORE OR A LOAD. `sel` carried (rb << 3) | width and defaulted
+    # to 0, so a line that reached here without one encoded rb 0 and width 0 and came back exit 0 --
+    # a byte access where the image has a word, at register 0 instead of the one on the line.
+    # A FILLER SLOT IS EXEMPT, because its address register and width are don't-care and 0 is as
+    # good a value as any. `nop.lsu` is the one such name, and hand-written sources do write it
+    # bare: requiring the dump everywhere broke four payloads the engine's divide pair assembles,
+    # each of them `LSU nop.lsu %r0,[%r6]` as a slot to fill.
+    if slot == "LSU" and m is None \
+            and not opcode_table()[0].get((slot, op), ("", ""))[0].startswith("nop"):
+        raise ValueError("an LSU line that loads or stores needs its `; sel=N`: the field holds "
+                         "(rb << 3) | width, and with none the line would encode register 0 at "
+                         "width 0. Only a filler `nop.lsu` may leave it off")
+    sel = int(m.group(1)) if m else 0
+    if slot == "LSU":
+        p = [x.strip() for x in t.split(",")]
+        if p[0].startswith("["):
+            ra, rd = _vunreg(p[0][1:-1]), _vunreg(p[1])
+        else:
+            rd, ra = _vunreg(p[0]), _vunreg(p[1][1:-1])
+        # `sel=` MEANS SOMETHING ELSE IN THE DISASSEMBLER'S OUTPUT, and a line pasted from there
+        # is the likeliest way to reach this function with a bad value. Measured on one real word,
+        # 0x044e24b9 at 0x0fe2d0, whose fields are rd 56, ra 36, rb 46, width 1: the disassembler
+        # renders it `st.b [%r46],%r36  ; sel=56`, putting rb in the brackets, ra second and rd
+        # after `sel=`, with the width in the mnemonic suffix. This dialect renders the same word
+        # `st [%r36],%r56  ; sel=369`, putting ra in the brackets, rd second and (rb << 3) | width
+        # after `sel=`. Three fields are permuted and the width sits in two different places, so
+        # neither dialect accepts the other's text and the two agree on no store.
+        #
+        # The disassembler has the roles the image supports: a store selector is its load
+        # selector plus 8, and rd carries 56 where the load at the same unit carries 48, so rd is
+        # the selector number. This dialect's `sel=` is a field dump that happens to share the
+        # spelling.
+        #
+        # WITHOUT THIS, a pasted store line reached `encode()` and came back
+        # `width=4 overflows 2 bits -- refusing to mask it`, which is true of the field and says
+        # nothing about the dialect that produced the number.
+        if (sel & 7) > 3:
+            raise ValueError(
+                "sel=%d gives width %d, which overflows the 2-bit field. In THIS dialect `sel=` "
+                "is (rb << 3) | width; in a `cms-dis` listing it is the selector number alone, "
+                "and that listing also puts a different register in the brackets. A store line "
+                "copied from a listing has to be restated, not re-punctuated." % (sel, sel & 7))
+        return dict(op=op, rd=rd, ra=ra, rb=sel >> 3, width=sel & 7)
+    if not t:
+        return dict(op=op, rd=0, ra=0, rb=0, width=3)
+    p = [x.strip() for x in t.split(",")]
+    if len(p) == 2:
+        return dict(op=op, rd=_vunreg(p[0]), ra=_vunreg(p[1]), imm8=0)
+    if p[2].startswith("%"):
+        return dict(op=op, rd=_vunreg(p[0]), ra=_vunreg(p[1]), rb=_vunreg(p[2]), width=3)
+    return dict(op=op, rd=_vunreg(p[0]), ra=_vunreg(p[1]), imm8=int(p[2], 0) & 0xFF)
+
+
+def _src_bru_word(name, text, labels, hdr):
+    def tag(k, d=0):
+        m = re.search(r"\{%s=(0x[0-9a-f]+|\d+)\}" % k, text)
+        return int(m.group(1), 0) if m else d
+    body = re.sub(r"\s*\{[a-z0-9]+=[^}]+\}", "", text).strip()
+    if name == "ret":
+        return encode("BRU", hdr, cond=0, b24=0, ind=1, b7_22=0, ra=58, b0=0)
+    if name == "jmp.ind":
+        return encode("BRU", hdr, cond=tag("c"), b24=tag("b24"), ind=1,
+                          b7_22=tag("b7_22"), ra=_vunreg(body), b0=tag("b0"))
+    cond = _src_bru_cond(name)
+    if cond is None:
+        m = re.fullmatch(r"(?:br|call)\.c(\d+)", name)
+        if not m:
+            raise ValueError("no branch named %r" % name)
+        cond = int(m.group(1))
+    if not body:
+        raise Refused("incomplete-line", "%s names no target; a direct branch takes a label or "
+                                         "an absolute address" % name)
+    if body in labels:
+        tgt = labels[body]
+    else:
+        try:
+            tgt = int(body, 0)
+        except ValueError:
+            raise Refused("incomplete-line", "%r is neither an address nor a label this source "
+                                             "defines" % body)
+    return encode("BRU", hdr, cond=cond, b24=tag("b24"), ind=0, target=tgt)
+
+
+def name_hint(rest):
+    """The mnemonic a line would fall back to once its brace groups are stripped, for a refusal
+    message that names the word the caller would have got instead of the one they asked for."""
+    stripped = re.sub(r"\s*\{[^}]*\}", "", rest).strip()
+    return stripped.split()[0] if stripped else ""
+
+
+def src_line_word(line, labels, btype=None, commit=0, carrier=False):
+    """One source line to one 32-bit word, which is the path `build` and `emit` both take."""
+    p = line.split(None, 1)
+    slot, rest = p[0], (p[1] if len(p) > 1 else "")
+    raw = re.search(r"\{word=(0x[0-9a-f]+)\}", rest)
+    if raw:
+        return int(raw.group(1), 0)
+    over = re.search(r"\{op=(0x[0-9a-f]+)\}", rest)
+    tflag = re.search(r"\{t=(\d+)\}", rest)
+    wflag = re.search(r"\{w=(\d+)\}", rest)
+    for _g in re.findall(r"\{[^}]*\}", rest):
+        if _g.startswith("{op=") and not re.fullmatch(r"\{op=0x[0-9a-f]+\}", _g):
+            raise Refused("incomplete-line",
+                          "%s: %r is not of the form {op=0xNNN}, so the opcode it names would be "
+                          "dropped and the line would assemble as %r" % (slot, _g, name_hint(rest)))
+        if "," in _g:
+            raise Refused("incomplete-line",
+                          "%s: %r carries a comma and no key of this format takes one, so part of "
+                          "it would be dropped" % (slot, _g))
+    keep = rest
+    rest = re.sub(r"\s*\{(op|t|w)=[^}]+\}", "", rest).strip()
+    name = rest.split()[0] if rest else ""
+    text = rest[len(name):].strip()
+    hdr = int(tflag.group(1)) if tflag else (((commit << 2) | (btype or 0)) if carrier else 0)
+    if slot == "BRU":
+        kn = keep.split()[0]
+        return _src_bru_word(kn, keep[len(kn):], labels, hdr)
+    op = int(over.group(1), 0) if over else _src_resolve(slot, name, text)
+    if op is None:
+        cls = ("ambiguous-key" if opcode_table()[1].get((slot, name)) else "name-not-in-table")
+        raise Refused(cls, "%s %s: state the opcode with {op=0xNNN}" % (slot, rest))
+    f = _src_explicit(keep, op)
+    if f is None:
+        f = _src_fields(slot, text, op)
+        if wflag and "imm8" not in f:
+            f["width"] = int(wflag.group(1))
+    return encode(slot, hdr, **f)
+
+
+def _src_bru_text(o, labels):
+    """A branch line carrying every field of its word, including the ones `fmt_op` does not print:
+    `bru_map` recovers those by rendering an image and a reader has none."""
+    if o.ind:
+        if (o.b7_22, o.ra, o.b0, o.cond, o.b24) == (0, 58, 0, 0, 0):
+            return "ret"
+        return "jmp.ind %s  {b24=%d}  {b7_22=0x%04x}  {b0=%d}%s" % (
+            _vreg(o.ra), o.b24, o.b7_22, o.b0, "  {c=%d}" % o.cond if o.cond else "")
+    if o.type in (0, 4):
+        # No bit above bit 0 gates a branch of these two types and bit 0 is the link bit, so the
+        # field is not a condition here: the name states that bit and `.cN` states the field.
+        name = ("call" if o.cond & 1 else "br") + ("" if o.cond < 2 else ".c%d" % o.cond)
+    else:
+        name = "br." + BR_COND[o.cond]
+    tgt = labels.get(o.target, "0x%06x" % o.target)
+    return "%s %s%s" % (name, tgt, "  {b24=%d}" % o.b24 if o.b24 else "")
+
+
+def emit_source(img, lo, hi, out=None, dialect="fields"):
+    """Write [lo, hi) of `img` as source. Returns (lines, bundles, tails, raw_escapes)."""
+    byop = opcode_table()[0]
+    addrs = [a for a in img.order if lo <= a < hi]
+    if not addrs:
+        raise ValueError("no bundle decodes in [%#x, %#x)" % (lo, hi))
+    labels = {a: "L_%06x" % a for a in addrs if a in img.xrefs}
+    rev = {v: k for k, v in labels.items()}
+    if dialect == "listing":
+        L = ["; one line per slot: `cms-dis`'s text for that operation, and a brace group for",
+             "; each field that text does not determine -- the opcode always, since a mnemonic",
+             "; the renderer prints does not always name one. A branch target is a label.",
+             "; `cms-asm build` needs no image",
+             ".dialect listing",
+             ".org 0x%06x" % addrs[0]]
+    else:
+        L = ["; one line per slot, every field explicit; `cms-asm build` needs no image",
+             ".org 0x%06x" % addrs[0]]
+    tails = raws = 0
+    pos = None
+    for a in addrs:
+        b = img.bundles[a]
+        btype, off = src_layout([o.slot for o in b.ops])
+        car = next(x for x in b.ops if carries_bundle_header(b, x))
+        bcommit = (car.word >> 31) & 1
+        if pos is not None and a != pos:
+            gap = img.data[pos:a]
+            L.append("        .bytes " + " ".join(
+                "%08x" % w for w in struct.unpack("<%dI" % (len(gap) // 4), gap)))
+        pos = a + b.size
+        if a in labels:
+            L.append("%s:" % labels[a])
+        for s in SRC_ORDER:
+            o = next((x for x in b.ops if x.slot == s), None)
+            if o is None:
+                continue
+            if s == "BRU":
+                cand = "%-5s %-10s {t=%d}" % ("BRU", _src_bru_text(o, labels), (o.word >> 29) & 7)
+                try:
+                    ok = src_line_word(cand, rev) == o.word
+                except Exception:
+                    ok = False
+                if not ok:
+                    cand = "%-5s %-10s {word=0x%08x}" % ("BRU", "op", o.word)
+                    raws += 1
+                # THE BRANCH UNIT KEEPS THIS FORMAT'S SPELLING AND CARRIES THE OTHER AS A NOTE.
+                # `ret` here is the indirect form, 48 sites of 4.5.2, so the 1,350 type-0 returns
+                # have no name in this grammar and spell as `br 0x000000` -- a branch to address
+                # zero, which is how a real zero-trip guard was read past once. Renaming would move
+                # three shipped payloads, and the target is better off a LABEL than the absolute
+                # address a listing prints, so the line keeps its own spelling and says what a
+                # chapter would show beside it.
+                if dialect == "listing":
+                    shown = _lst_flat(_RENDER.fmt_op(o))
+                    mine = cand.split()[1]
+                    # ONLY WHERE THE TWO NAME DIFFERENT ACTIONS. `br.eq` against `br.7.eq` differ
+                    # in the type, which the line already states as `{t=7}`, so a note repeating it
+                    # crowds out one that says what the branch decides. `br 0x000000` against `ret`
+                    # is a different action and keeps the note. Since this format names the link
+                    # bit too, `call` against `call` is the same action under one name, and a note
+                    # repeating the mnemonic the line already carries is dropped with the rest.
+                    if shown and shown.split()[0] != mine and not (
+                            mine.startswith("br") and shown.split()[0].startswith("br")):
+                        cand = "%-44s ; %s" % (cand.rstrip(), shown)
+                L.append("        " + cand.rstrip())
+                continue
+            hdr = (o.word >> 29) & 7
+            tf = "  {t=%d}" % hdr if (s != SRC_CARRIER[btype] and hdr) else ""
+            if dialect == "listing":
+                # THE OPCODE IS ALWAYS STATED, because a mnemonic the renderer prints does not
+                # always name one: it spells an unnamed encoding as its nine bits and borrows a
+                # name for several. The groups after it are the fields the listing prints
+                # nowhere -- over a 2,500-operation sample the lines its text does not determine
+                # are special-register operations without exception, and the rival words differ in
+                # the width and the 8-bit immediate at every one.
+                base = "%-5s %s" % (s, _lst_flat(_RENDER.fmt_op(o)))
+                for extra in ("", "  {op=0x%03x}" % o.op, "  {w=%d}" % (o.width or 0),
+                              "  {op=0x%03x}  {w=%d}" % (o.op, o.width or 0),
+                              "  {op=0x%03x}  {w=%d}  {imm=0x%02x}"
+                              % (o.op, o.width or 0, o.imm8 or 0),
+                              "  {op=0x%03x}  {rb=%d}  {w=%d}  {imm=0x%02x}"
+                              % (o.op, o.rb or 0, o.width or 0, o.imm8 or 0),
+                              "  {op=0x%03x}  {rd=%d}  {ra=%d}  {rb=%d}  {w=%d}  {imm=0x%02x}"
+                              % (o.op, o.rd, o.ra, o.rb or 0, o.width or 0, o.imm8 or 0),
+                              "  {word=0x%08x}" % o.word):
+                    cand = base + extra + tf
+                    try:
+                        if listing_line_word(cand, hdr, b.imm32) == o.word:
+                            break
+                    except Refused:
+                        pass
+                else:
+                    raise ValueError("no listing spelling of %s 0x%03x reproduces %08x"
+                                     % (s, o.op, o.word))
+                if extra:
+                    tails += 1
+                    raws += 1 if "word=" in extra else 0
+                L.append("        " + cand.rstrip())
+                continue
+            nm, form = byop.get((s, o.op), ("op", OPFORM_DEFAULT))
+            txt = _src_operands(o, form)
+            allf = ("  {op=0x%03x}  {rd=%d}  {ra=%d}  {rb=%d}  {w=%d}"
+                    % (o.op, o.rd, o.ra, o.rb or 0, o.width or 0))
+            immf = ("  {op=0x%03x}  {rd=%d}  {ra=%d}  {imm=0x%02x}"
+                    % (o.op, o.rd, o.ra, o.imm8 or 0))
+            for extra in ("", "  {w=%d}" % (o.width or 0), "  {op=0x%03x}" % o.op,
+                          "  {op=0x%03x}  {w=%d}" % (o.op, o.width or 0), allf, immf,
+                          "  {word=0x%08x}" % o.word):
+                cand = "%-5s %-10s %s%s%s" % (s, nm, txt, extra, tf)
+                try:
+                    if src_line_word(cand, rev, btype=btype, commit=bcommit,
+                                     carrier=(s == SRC_CARRIER[btype])) == o.word:
+                        break
+                except Exception:
+                    pass
+            else:
+                raise ValueError("no spelling of %s 0x%03x reproduces %08x -- a field this "
+                                 "format has no place for" % (s, o.op, o.word))
+            if extra:
+                tails += 1
+                raws += 1 if "word=" in extra else 0
+            L.append("        " + cand.rstrip())
+        if b.imm32 is not None:
+            L.append("        imm32 0x%08x" % b.imm32)
+        if bcommit:
+            L.append("        cmit")
+        if btype == 0 and getattr(b, "commit2", 0):
+            L.append("        cmit2")
+        L.append("        ;;")
+    text = "\n".join(L) + "\n"
+    if out:
+        open(out, "w").write(text)
+    return text, len(addrs), tails, raws
+
+
+OPFORM_DEFAULT = "register"
+
+
+# ------------------------------------------------------------ the listing dialect, solved
+
+# THE DISASSEMBLER'S LINE AND THIS FORMAT'S LINE ARE TWO TEXTS FOR ONE WORD, and a file that
+# carries the listing's text reads like the chapter beside it. Reading that text back is done by
+# RENDERING CANDIDATES rather than by a second parser: the comparison is against the renderer
+# itself, so the two cannot drift. A parser written against the listing's notations would be a copy
+# of a renderer that moves as the reverse engineering names selectors and retires readings, and a
+# file that assembled today would stop.
+#
+# `build` OPENS NO IMAGE, which is the whole point of a shipped source, and the renderer needs one
+# only for the module table that resolves a `br.m` target. Measured over both builds: of 4.4.03's
+# 230,877 operations, 295 render differently without the table and every one is a BRU, which this
+# format spells on its own path; the other 230,582 and all 237,991 of 4.5.2's are identical with
+# the table and without it.
+class _Imageless(object):
+    """`fmt_op` with no image behind it."""
+
+    _modules = staticmethod(lambda: None)
+
+    def fmt_op(self, o, syms=None):
+        return Image.fmt_op(self, o, syms)
+
+
+_RENDER = _Imageless()
+_LST_NUM = re.compile(r"0x[0-9a-f]+|[0-9]+")
+
+
+def _lst_flat(text):
+    """The compared form of a listing line: whitespace collapsed and the `?` hedge gone.
+
+    `?` MARKS A READING AND CARRIES NO FIELD, and the published tool strips it where the working
+    copy prints it -- `sel=4?` against `sel=4`. Comparing it would make a file built by the tool
+    that wrote it and refused by the other, so neither side carries it into the comparison.
+    """
+    return re.sub(r"\s+", " ", text.replace("?", "")).strip()
+
+
+def _lst_candidates(text):
+    """Every register number the line's own text could be naming.
+
+    The listing packs fields: a store renders `[sel13:142]`, where 13 is the destination and 142 is
+    `(rb << 2) | width`, so a bare integer is a candidate for a register and so is that integer
+    shifted down two. `%sp` is in the renderer's name table and not in this format's, which is why
+    the table is read from there rather than restated.
+    """
+    out = {0, 62, 63}
+    for i, name in enumerate(REGNAMES):
+        if name in text:
+            out.add(i)
+    for i in range(58, 64):
+        if "%%lr%d" % (i - 58) in text:
+            out.add(i)
+    for m in _LST_NUM.finditer(text):
+        t = m.group(0)
+        v = int(t, 16) if t.startswith("0x") else int(t.lstrip("0") or "0", 10)
+        out.add(v & 63)
+        out.add((v >> 2) & 63)
+    return sorted(out)
+
+
+def _lst_immediates(text):
+    out = {0}
+    for m in _LST_NUM.finditer(text):
+        t = m.group(0)
+        v = int(t, 16) if t.startswith("0x") else int(t.lstrip("0") or "0", 10)
+        out.add(v & 0xff)
+        out.add((-v) & 0xff)
+    return sorted(out)
+
+
+def listing_words(slot, hdr, op, text, pins=None, imm32=None):
+    """Every word of this slot, header and opcode whose rendering equals `text`.
+
+    More than one is the answer when the listing prints fewer fields than the encoding carries --
+    the special-register pair, where the rival words differ in the width and the 8-bit immediate at
+    every one of them. `pins` are the fields the line states outright, which narrow the search:
+    over a 2,500-operation sample of 4.5.2 the ambiguous lines are all special-register, and
+    stating the width and the immediate separates every one of them.
+    """
+    pins = pins or {}
+    want = _lst_flat(text)
+
+    def render(w):
+        # THE LONG IMMEDIATE LIVES IN ANOTHER SLOT OF THE SAME BUNDLE. The renderer resolves it
+        # into the line -- `addil %r13,%zero,0x001cc9ec` -- so a candidate rendered without it
+        # reads `0x00000000` and matches nothing, and 10.20% of a listing's lines would each fall
+        # to a raw-word escape. The file carries that slot on its own `imm32` line, so the value
+        # is in hand by the time the group is assembled.
+        o = Op(0, slot, w)
+        o.imm32 = imm32
+        return _lst_flat(_RENDER.fmt_op(o))
+    hits = set()
+    regs = _lst_candidates(want)
+    rds = [pins["rd"]] if "rd" in pins else regs
+    ras = [pins["ra"]] if "ra" in pins else regs
+    rbs = [pins["rb"]] if "rb" in pins else regs
+    widths = [pins["w"]] if "w" in pins else range(4)
+    imms = [pins["imm"]] if "imm" in pins else _lst_immediates(want)
+    for rd in rds:
+        for ra in ras:
+            for imm in imms:
+                try:
+                    w = encode(slot, hdr, op=op, rd=rd, ra=ra, imm8=imm)
+                except Exception:
+                    break                      # this opcode has no immediate form
+                if render(w) == want:
+                    hits.add(w)
+            for rb in rbs:
+                for width in widths:
+                    try:
+                        w = encode(slot, hdr, op=op, rd=rd, ra=ra, rb=rb, width=width)
+                    except Exception:
+                        continue
+                    if render(w) == want:
+                        hits.add(w)
+    return hits
+
+
+def listing_line_word(line, hdr, imm32=None):
+    """One listing line to one word, or a refusal naming why its text does not determine one."""
+    p = line.split(None, 1)
+    slot, rest = p[0], (p[1] if len(p) > 1 else "")
+    raw = re.search(r"\{word=(0x[0-9a-f]+)\}", rest)
+    if raw:
+        return int(raw.group(1), 0)
+    over = re.search(r"\{op=(0x[0-9a-f]+)\}", rest)
+    text = re.sub(r"\s*\{(op|t|w|rd|ra|rb|imm)=[^}]+\}", "", rest).strip()
+    if over is not None:
+        op = int(over.group(1), 0)
+    else:
+        name = text.split()[0] if text else ""
+        op = _src_resolve(slot, name, text[len(name):].strip())
+    # THE MNEMONIC NAMES THE OPCODE WHERE IT CAN, and `{op=0xNNN}` states it where it cannot. The
+    # renderer spells an unnamed encoding as its nine bits, borrows one name for several opcodes,
+    # and appends a width suffix to others, so the shipped table resolves a name to one opcode or
+    # to nothing -- and a line whose name resolves to the WRONG opcode renders nothing and refuses,
+    # rather than assembling something else. Stating it on every line read as noise: 87 of 87 in
+    # one window carried a group a reader has no use for.
+    if op is None:
+        raise Refused("listing-opcode-unstated",
+                      "%s %s: the shipped table resolves that name to no single opcode in that "
+                      "slot, so the line states it as {op=0xNNN}" % (slot, text))
+    pins = {}
+    for k in ("rd", "ra", "rb", "w", "imm"):
+        m = re.search(r"\{%s=(0x[0-9a-f]+|\d+)\}" % k, rest)
+        if m:
+            pins[k] = int(m.group(1), 0)
+    # THE LONG IMMEDIATE BELONGS TO ONE SLOT OF THE BUNDLE, not to the bundle. The renderer
+    # resolves it into the line of whichever operation consumes it -- `addil %r13,%zero,0x001cc9ec`
+    # -- and prints the other slots without it. Rendering every candidate with the value set
+    # changed the store and the special-register read in the same bundle into text they never
+    # print, and each fell to a raw-word escape. So the search runs without it first and only
+    # reaches for it when nothing rendered the line.
+    hits = listing_words(slot, hdr, op, text, pins)
+    if len(hits) != 1 and imm32 is not None:
+        hits = listing_words(slot, hdr, op, text, pins, imm32) or hits
+    if len(hits) == 1:
+        return hits.pop()
+    if not hits:
+        raise Refused("listing-renders-nothing",
+                      "%s: no word of opcode 0x%03x renders %r, so the line is not this "
+                      "renderer's text for that operation" % (slot, op, text))
+    raise Refused("listing-ambiguous",
+                  "%s: %d words of opcode 0x%03x render %r, so the line does not determine one; "
+                  "state the fields it does not print" % (slot, len(hits), op, text))
+
+
+# A NOTE IS CUT BEFORE A LINE IS CLASSIFIED, not after, because two line forms were matched by
+# equality against the whole stripped line. `cmit  ; the note` stopped being a commit line and
+# `;;  ; the note` stopped being a terminator, and NEITHER FAILED. Measured on the three shipped
+# payloads: a note on every `cmit` builds to the same length with 124, 169 and 166 bytes changed.
+# A note on one terminator is worse -- a {LSU,ALU1} bundle followed by an {ALU0} bundle merges
+# into one legal 16-byte bundle, exit 0, same length, every byte different -- and the payloads
+# refuse only because their own merges happen to collide on a slot.
+# A BRACE GROUP MAY FOLLOW THE DUMP. In the listing dialect a store reads
+# `st [%sp],%r14  ; sel=28  {op=0x044}`, where the selector is where the renderer puts it and the
+# opcode is stated after it -- so the segment after the `;` carries both, and a pattern matching
+# the dump alone read the whole of it as prose and refused the line for carrying `sel=`.
+_SEL_DUMP = re.compile(r"\s*sel=\d+\??(\s*\{[^}]*\})*\s*")
+
+
+def _src_cut(raw):
+    """One source line in, its code and its note out. `; sel=` is a field, so it stays in code."""
+    t = raw.strip()
+    if t.startswith(";;"):
+        return ";;", t[2:].strip()
+    if t.startswith(";"):
+        return "", t[1:].strip()
+    seg = t.split(";")
+    code, i = [seg[0]], 1
+    while i < len(seg) and _SEL_DUMP.fullmatch(seg[i]):
+        code.append(seg[i])
+        i += 1
+    note = ";".join(seg[i:]).strip()
+    # A NOTE THAT ATE THE FIELD SAYS SO. `; sel=28 the byte store` is one segment and not a dump,
+    # so the cut takes the number with it, and the store then encodes rb 0 and width 0 at exit 0.
+    # A SWALLOWED DUMP IS `sel=` FOLLOWED BY A NUMBER. Refusing every note that mentions the token
+    # refused a note ABOUT it -- `; sel= names the address space this access touches`, which is the
+    # one line of a file where that token is explained.
+    if re.search(r"sel=\s*\d", note):
+        raise Refused("incomplete-line",
+                      "%r is a note and carries a `sel=` value, which is a field: write the dump "
+                      "as `; sel=N` alone and open the note with a second `;`" % note)
+    return ";".join(code).strip(), note
+
+
+DIALECTS = ("fields", "listing")
+
+
+def build_source(text):
+    """Source in, bytes out. Opens no image: the opcode table and `encode` are the whole input."""
+    org = pc = None
+    cur, groups, labels = [], [], {}
+    # WHICH DIALECT A FILE IS IN IS DECLARED AND NOT GUESSED. The two spell one word differently
+    # and a store's text is valid in both: the listing's `st.b [%r46],%r36  ; sel=56` parses in the
+    # field dialect as well, where the brackets hold a different register and `sel=` means
+    # `(rb << 3) | width` -- so a file read in the wrong dialect assembles to a different word and
+    # exits 0. A source with no `.dialect` line is in the field dialect, which is every file
+    # written before this directive existed.
+    dialect = "fields"
+    # THE `.org` CHECK IS FIRST, not last: a source without one used to reach `pc += ...` with
+    # `pc` still None and come back as a TypeError traceback, which is the one failure a reader
+    # cannot act on.
+    if not any(l.strip().startswith(".org") for l in text.splitlines()):
+        raise Refused("incomplete-line", "the source states no `.org`, so nothing has an address "
+                                         "and no branch resolves")
+    for raw in text.splitlines():
+        t, _note = _src_cut(raw)
+        if t == ";;":
+            groups.append((pc, cur)); pc += _src_size(cur); cur = []; continue
+        if not t:
+            continue
+        if t.startswith(".bytes"):
+            ws = [int(x, 16) for x in t.split()[1:]]
+            groups.append((pc, [".raw"] + ["%08x" % w for w in ws])); pc += 4 * len(ws); continue
+        if t.startswith(".org"):
+            # THE FIRST `.org` IS THE FILE'S BASE. A second one moves the cursor, which is how an
+            # excerpt leaves out the code between two pieces it keeps -- and `org` was reassigned
+            # with it, so `build` reported the LAST piece's address as the file's. One excerpt of
+            # two pieces at 0x100000 and 0x100100 came back "16 bytes from 0x100100".
+            pc = int(t.split()[1], 0)
+            if org is None:
+                org = pc
+            continue
+        if t.startswith(".dialect"):
+            w = t.split()
+            if len(w) != 2 or w[1] not in DIALECTS:
+                raise Refused("incomplete-line",
+                              "`%s` names no dialect this format has: one of %s"
+                              % (t, ", ".join(DIALECTS)))
+            if groups or cur:
+                raise Refused("incomplete-line",
+                              "`.dialect` comes before the first bundle, since it decides how "
+                              "every operation line is read")
+            dialect = w[1]
+            continue
+        if t.endswith(":"):
+            labels[t[:-1]] = pc; continue
+        head = t.split()[0]
+        if head not in SRC_ORDER and head not in ("cmit", "cmit2") and not head.startswith("imm32"):
+            raise Refused("incomplete-line", "%r begins no line this format has: a line names a "
+                                             "slot, or is `cmit`, `cmit2`, `imm32`, `.org`, "
+                                             "`.bytes`, a label or `;;`" % head)
+        cur.append(t)
+    if not groups:
+        raise Refused("incomplete-line", "the source carries an `.org` and no bundle, so `build` "
+                                         "would write nothing and exit 0")
+    return b"".join(_src_group(at, lines, labels, dialect) for at, lines in groups), org
+
+
+def _src_hdr(line, btype, commit, carrier):
+    """Bits 29-31 of a slot's word: stated by `{t=N}`, or the commit and type the carrier holds."""
+    m = re.search(r"\{t=(\d+)\}", line)
+    if m:
+        return int(m.group(1))
+    return ((commit << 2) | (btype or 0)) if carrier else 0
+
+
+def _src_size(lines):
+    if lines and lines[0] == ".raw":
+        return 4 * (len(lines) - 1)
+    btype, _ = src_layout([l.split()[0] for l in lines if l.split()[0] in SRC_ORDER])
+    return 16 if btype == 0 else 8
+
+
+def _src_group(at, lines, labels, dialect="fields"):
+    if lines and lines[0] == ".raw":
+        return b"".join(struct.pack("<I", int(x, 16)) for x in lines[1:])
+    btype, off = src_layout([l.split()[0] for l in lines if l.split()[0] in SRC_ORDER])
+    buf = bytearray(16 if btype == 0 else 8)
+    commit = any(l == "cmit" for l in lines)
+    imm32 = next((int(l.split()[1], 0) for l in lines if l.startswith("imm32")), None)
+    for l in lines:
+        if l.split()[0] not in SRC_ORDER:
+            continue
+        slot = l.split()[0]
+        # THE BRANCH UNIT KEEPS ITS OWN SPELLING IN BOTH DIALECTS. The renderer resolves a `br.m`
+        # target through the image's module table -- 295 sites on 4.4.03 -- so its text for those
+        # is not reproducible without the image, and `build` opens none. `_src_bru_text` carries
+        # every field of the word instead.
+        if dialect == "listing" and slot != "BRU":
+            w = listing_line_word(l, _src_hdr(l, btype, commit,
+                                              carrier=(slot == SRC_CARRIER[btype])), imm32)
+        else:
+            w = src_line_word(l, labels, btype=btype, commit=commit,
+                              carrier=(slot == SRC_CARRIER[btype]))
+        struct.pack_into("<I", buf, off[slot], w)
+    if imm32 is not None:
+        used = set(off.values())
+        iw = [4 * j for j in range(len(buf) // 4) if 4 * j not in used]
+        struct.pack_into("<I", buf, iw[0], imm32)
+    if btype == 0 and any(l == "cmit2" for l in lines):
+        buf[15] |= 0x80
+    return bytes(buf)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    subs = ("asm", "fields", "gate", "templates", "degenerate", "emit", "build",
+            "compare", "names")
+    # TEXT IN IS THE BARE INVOCATION, because that is the pipeline README.md
+    # publishes. `asm` is inserted only when no subcommand was named and no help was asked
+    # for, and after any leading `--image`, which is a top-level option.
+    if not any(t in subs for t in argv) and not {"-h", "--help"} & set(argv):
+        at = 0
+        while at < len(argv) and argv[at].startswith("--image"):
+            at += 1 if "=" in argv[at] else 2
+        argv.insert(min(at, len(argv)), "asm")
+    ap = argparse.ArgumentParser(
+        prog="cms-asm", description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(__doc__.split("\n\n")[1:]))
+    ap.add_argument("--image", metavar="IMAGE",
+                    help="a CMS image file: its bundles are the templates, and its "
+                         "candidate sets are discovered by rendering it. Only the census "
+                         "subcommands need it: `asm` and `fields` compose from the shipped "
+                         "tables, `emit` takes its file positionally, and `build` reads no "
+                         "image at all")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sp.add_parser("asm", help="text in, words out (the bare invocation)")
+    p.add_argument("text", nargs="*", help="one rendered operation; with none, read stdin")
+    p.add_argument("--slot", choices=SLOTS, help="the slot, where the text does not settle it")
+    p.add_argument("--template", type=_addr, metavar="ADDR",
+                   help="the bundle whose bytes the word is built into; the default is "
+                        "discovered")
+    p.add_argument("--op-word", action="store_true", help="print the operation word only")
+    p.add_argument("--bundle", action="store_true",
+                   help="also decode the composed bundle back and say what it is")
+
+    p = sp.add_parser("fields", help="fields in, one word out -- what text cannot express")
+    p.add_argument("--slot", choices=SLOTS, required=True)
+    for nm in ("op", "rd", "ra", "rb", "imm", "width", "cond", "b24", "ind", "target",
+               "b7_22", "b0", "imm32"):
+        p.add_argument("--" + nm, type=_addr)
+    p.add_argument("--type", type=_addr, dest="hdr",
+                   help="bits 29-31 explicitly; WITHOUT it they come from the template")
+    p.add_argument("--template", type=_addr, metavar="ADDR")
+    p.add_argument("--op-word", action="store_true")
+
+    p = sp.add_parser("gate", help="round-trip every operation in the image")
+    p.add_argument("--force", choices=("perturb", "refuse", "empty"),
+                   help="run one forced failure on its own")
+    p.add_argument("--expect-slots", type=int,
+                   help="override the figure GATE_EXPECT holds for this build")
+    p.add_argument("--expect-bundles", type=int)
+
+    p = sp.add_parser("emit", help="a payload or an image range as source")
+    p.add_argument("file", help="a CMS image, or a payload with --base")
+    p.add_argument("range", nargs="?", metavar="LO-HI", help="the range; the default is all of it")
+    p.add_argument("--base", type=_addr, help="the load address of a bare payload file")
+    p.add_argument("--out", help="write here instead of stdout")
+    p.add_argument("--dialect", choices=DIALECTS, default="fields",
+                   help="`fields` writes every operand field explicitly; `listing` writes "
+                        "`cms-dis`'s text for each operation plus a brace group for each field "
+                        "that text does not determine, which is what `build` reads back "
+                        "(default: fields)")
+
+    p = sp.add_parser("build", help="source in, bytes out -- no image is read")
+    p.add_argument("file", help="a source file written by `emit`, or `-` for stdin")
+    p.add_argument("--out", help="write the bytes here instead of hex on stdout")
+    p.add_argument("--expect", help="a file the bytes must equal, which exits non-zero if not")
+
+    p = sp.add_parser("names", help="what the shipped tables accept -- no image needed")
+    p.add_argument("--grep", metavar="RX", help="only tokens matching this expression")
+
+    p = sp.add_parser("compare", help="assemble every live rendering BOTH ways and diff")
+    p.add_argument("--limit", type=int, default=12, help="rows of disagreement to print")
+
+    p = sp.add_parser("degenerate", help="every degenerate input must refuse, not trace")
+    p.add_argument("--force", action="store_true",
+                   help="remove the slot-prefix guard and confirm this clause names it")
+    sp.add_parser("templates", help="the discovered template for each slot")
+
+    a = ap.parse_args(argv)
+    # A MISSING --image REACHES THE READER AS A SENTENCE, not a traceback. `_open` still
+    # refuses on its own at each call site, which is what a caller using this as a library
+    # gets; this is the CLI's rendering of the same refusal.
+    if a.cmd in IMAGE_SUBS and not a.image:
+        print("cms-asm: %s reports on an image: name one with --image. `asm` and `fields` "
+              "need none -- they compose from the %s shipped beside this tool"
+              % (a.cmd, TABLES_NAME), file=sys.stderr)
+        return 2
+    if a.cmd == "build":
+        # NO IMAGE IS OPENED HERE, which is the whole point of the source form: the opcode table
+        # and `encode` are the entire input, so a reader needs no firmware of their own.
+        text = sys.stdin.read() if a.file == "-" else open(a.file).read()
+        try:
+            data, org = build_source(text)
+        except (Refused, ValueError) as e:
+            return _vdie("build", e)
+        if a.out:
+            open(a.out, "wb").write(data)
+            print("%s: %d bytes from %#x" % (a.out, len(data), org))
+        else:
+            for i in range(0, len(data), 16):
+                k = min(4, (len(data) - i) // 4)
+                print("%06x: %s" % (org + i, " ".join(
+                    "%08x" % w for w in struct.unpack_from("<%dI" % k, data, i))))
+        if a.expect:
+            want = open(a.expect, "rb").read()
+            if data != want:
+                print("build: %d bytes against %s's %d, and they differ"
+                      % (len(data), a.expect, len(want)), file=sys.stderr)
+                return 1
+            print("build: identical to %s, %d bytes" % (a.expect, len(data)))
+        return 0
+    if a.cmd == "emit":
+        if a.base is not None:
+            raw = open(a.file, "rb").read()
+            # A UNIQUE TEMPORARY, AND REMOVED. The padded file used to be one fixed path under
+            # TMPDIR, so two `emit --base` runs at once wrote and read each other's bytes, and
+            # nothing ever unlinked it -- 67 MB of them were sitting there when this was found.
+            # `Image` reads the whole file in its constructor, so the unlink is safe right after.
+            fd, tmp = tempfile.mkstemp(prefix="cms-asm-emit-", suffix=".bin")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(bytes(a.base) + raw)
+                img = Image(tmp, code_start=a.base, data_start=a.base + len(raw))
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            lo, hi = a.base, a.base + len(raw)
+            # A RANGE GIVEN WITH `--base` WAS DISCARDED. The whole file came out whatever was
+            # asked for, at exit 0 and with the same line on stdout -- so narrowing a ROM window
+            # from 0x3ff1ad0-0x3ff1b10 to 0x3ff1ad0-0x3ff1ae0 returned all 8 bundles and wrote a
+            # file whose header named 4. The two spellings of a window are not interchangeable:
+            # a CMS image is cut by the range and a raw file by `dd`, and a reader who gives both
+            # is asking for the narrower of them.
+            if a.range:
+                rlo, rhi = _vrange(a.range)
+                if not (lo <= rlo < rhi <= hi):
+                    return _vdie("emit", ValueError(
+                        "%s at --base %#x covers [%#x, %#x), and the range asked for is "
+                        "[%#x, %#x). Cut a wider window out of the file first, or give the "
+                        "range this one holds" % (a.file, a.base, lo, hi, rlo, rhi)))
+                lo, hi = rlo, rhi
+        else:
+            known = BUILD_BOUNDS.get(identify_build(open(a.file, "rb").read()))
+            img = Image(a.file, code_start=known[0] if known else None,
+                            data_start=known[1] if known else None)
+            lo, hi = (_vrange(a.range) if a.range else (img.code_start, img.data_start))
+        try:
+            text, n, tails, raws = emit_source(img, lo, hi, a.out, dialect=a.dialect)
+        except ValueError as e:
+            return _vdie("emit", e)
+        if a.out:
+            print("%s: %d bundles, %d lines, %d field tails, %d raw-word escapes"
+                  % (a.out, n, len(text.splitlines()), tails, raws))
+        else:
+            sys.stdout.write(text)
+        return 0
+    if a.cmd == "gate":
+        return gate(_open(a, True), expect_slots=a.expect_slots,
+                    expect_bundles=a.expect_bundles, force=a.force)
+    if a.cmd == "names":
+        return names(_open(a), pattern=a.grep)
+    if a.cmd == "compare":
+        return compare(_open(a, True), limit=a.limit)
+    if a.cmd == "degenerate":
+        img = _open(a, True)
+        if a.force:
+            return _force_degenerate(img)
+        bad = check_degenerate(img)
+        # THE COMPOSED PATH GETS THE SAME INPUTS. Its refusals come from the same
+        # `classify` and the same parser, but its candidate sets and its bundle do not, so
+        # a guard that only ever ran against an image would not cover what a reader
+        # without firmware runs.
+        print("\nthe same inputs with no image, against data/" + TABLES_NAME)
+        bad += check_degenerate(composer())
+        bad += src_degenerate()
+        return 1 if bad else 0
+    if a.cmd == "templates":
+        img = _open(a, True)
+        for slot in SLOTS:
+            for imm in (False, True):
+                try:
+                    addr, pop = discover_template(img, slot, imm)
+                except ValueError as e:
+                    continue
+                print("%-5s%-7s template 0x%06x  bundle type %d  %d sites in that layout"
+                      % (slot, " imm32" if imm else "", addr, img.bundles[addr].type, pop))
+        return 0
+    img = _open(a)
+    if a.cmd == "fields":
+        try:
+            r = assemble_fields(img, a.slot, template=a.template, hdr=a.hdr,
+                                op=a.op, rd=a.rd, ra=a.ra, rb=a.rb, imm8=a.imm,
+                                width=a.width, cond=a.cond, b24=a.b24, ind=a.ind,
+                                target=a.target, b7_22=a.b7_22, b0=a.b0, imm32=a.imm32)
+        except ValueError as e:
+            print("cms-asm: %s" % e, file=sys.stderr)
+            return 1
+        print("%08x" % r.word if a.op_word else r.line())
+        return 0
+
+    lines = a.text if a.text else sys.stdin.read().splitlines()
+    from_stdin = not a.text
+    rc = 0
+    for ln in lines:
+        if ln.lstrip().startswith("#") or (from_stdin and not ln.strip()):
+            continue
+        try:
+            r = assemble_line(img, ln, slot=a.slot, template=a.template)
+        except Refused as e:
+            print("cms-asm: REFUSED %s" % _q(ln), file=sys.stderr)
+            print("        %s" % e, file=sys.stderr)
+            rc = 1
+            continue
+        except ValueError as e:
+            print("cms-asm: %s" % e, file=sys.stderr)
+            rc = 1
+            continue
+        print("%08x" % r.word if a.op_word else r.line())
+        if getattr(a, "bundle", False):
+            describe(r)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

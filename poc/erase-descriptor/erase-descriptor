@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Decide the unsigned 64 KB sector erase from a part's own firmware data.
+
+Code Morphing Software programs and erases its boot flash through a path that
+verifies no signature, and the destination is not a constant in the code: it
+comes out of a descriptor table that ships in the part's firmware data. One
+record type in that table arms a 64 KB JEDEC sector erase with UNPROTECT
+asserted, and the record's own entries say where. This reads that table out of
+artifacts you supply and reports whether the erase is armed and at what address.
+
+BY DEFAULT NOTHING IS ISSUED AND NOTHING IS WRITTEN. Without `--destroy` the
+erase is not performed, no MSR is touched, no device is opened; every input is
+opened read-only. `--destroy` issues the command for real, after a typed
+confirmation. On a part whose descriptor table arms it, the operation is a 64 KB
+erase of real flash with no software route back -- the vulnerabilities chapter's
+row for the unsigned sector-erase descriptor says what that costs -- so this tool
+decides it statically and stops there.
+
+HOW THE TABLE IS LOCATED. Not by address: the magic word 0xa9876543 is searched
+for, and the header's second dword gives the offset of the first record. A
+record is a 16-byte header {u16 type, u16 flags, u32, u32, u32 count} followed
+by `count` 12-byte entries, and the list ends with a record of type 0xFFFF. That
+framing is not a fit to the data -- it is forced by the summing loop in the
+parser, which walks `count` entries of 12 bytes, so the stride the parser
+computes has to be 12 per entry.
+
+WHY TYPE 6 DECIDES IT. The parser maps a record's type to a slot in an array of
+gate words and stores into that slot, advancing the slot pointer sixteen bytes
+per type. The value it stores is a select on whether the record's entry lengths
+sum to zero: a nonzero sum stores 1, which the erase path reads as armed. Type 6
+is the slot the erase path reads. A record whose entries sum to zero therefore
+disarms it, and a part with no type-6 record at all leaves that slot never
+written and never pre-cleared, which is not the same as zero -- this tool
+reports that case as UNREAD rather than as safe.
+
+THE DESTINATION IS ARITHMETIC on the entry, not a constant: an entry is
+{length, x86_base, bank}, the x86 ROM window is one bank wide at the top of the
+32-bit space, and the flash offset is
+
+    bank * banksz + (x86_base - (2**32 - banksz))
+
+with banksz one quarter of the part. 2 MB parts give a 512 KB bank; the 1 MB
+webpad gives 256 KB, and --part-size sets it.
+
+WHAT TO FEED IT. A descriptor-table artifact is any file holding the table --
+the captured firmware region, or a boot-ROM bank-0 dump. Pass --rom with the
+matching bank dump and the tool also reads what currently occupies the extent it
+derived, which is how "the erase destroys nothing on this part" is told apart
+from "the erase destroys the block it names".
+
+Standard library only.
+"""
+import argparse
+import os
+import struct
+import sys
+
+# THE END-TO-END COMMAND, AND IT IS LIVE UNDER `--destroy`.
+#
+# Everything above decides the erase from firmware data. What follows assembles
+# the command that fires it, prints it register by register, and under
+# `--destroy` issues it after a typed confirmation. Without that flag nothing is
+# written: the default path prints and stops.
+#
+# WHAT `--destroy` COSTS. A 64 KB JEDEC sector erase of real flash, with
+# UNPROTECT asserted, at the address the part's own descriptor table names. No
+# software path restores it. One byte programmed from 0xFF to 0xFE on an HP t5700
+# stopped that machine POSTing for good, and the repair was the chip off the
+# board. The flag exists because the owner of a part asked for the whole chain to
+# be runnable; it is not a thing to pass while exploring.
+#
+# WHAT THE COMMAND IS. `ptt_8042_commands` takes its command nibble from
+# `EDX & 0xf0000000`, and nibble 0xE reaches the flash programmer with no
+# signature verified. `EAX` carries the guest linear address of the record to
+# program. So the whole operation is three register writes and one instruction:
+#
+#     EDX = 0xe0000000                 the command nibble
+#     EAX = <guest linear address>     the record CMS will program
+#     WRMSR 0x80868040
+#
+# THE RECORD IS CMS's OWN, which is why this is not a write of attacker bytes:
+# the programmed record is built by CMS at 0x1d62dc, so the byte that lands is
+# CMS-chosen. The erase is the destructive half, and its destination is the
+# descriptor table's -- decided above, not chosen here.
+PTT_MSR = 0x80868040
+FLASH_NIBBLE = 0xE
+NIBBLE_SHIFT = 28        # the dispatcher masks EDX & 0xf0000000
+
+
+def msr_write(cpu, reg, value):
+    """Write one 64-bit MSR through /dev/cpu/N/msr. Raises OSError on failure.
+
+    The kernel's msr driver takes the register number as the file offset and the
+    value as eight little-endian bytes, so one seek and one write is the whole
+    operation. The `msr` module has to be loaded and this process has to be root.
+    """
+    path = "/dev/cpu/%d/msr" % cpu
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        os.lseek(fd, reg, os.SEEK_SET)
+        written = os.write(fd, struct.pack("<Q", value))
+    finally:
+        os.close(fd)
+    if written != 8:
+        raise OSError("%s took %d byte(s) of 8" % (path, written))
+
+
+def fire(addr, armed, confirm, cpu):
+    """Print the command that programs flash, and under `confirm` issue it.
+
+    `addr` is the guest linear address EAX carries. Without `confirm` nothing is
+    written. With it, the word ERASE has to be typed before the store runs.
+    """
+    edx = FLASH_NIBBLE << NIBBLE_SHIFT
+    print("")
+    print("  the command that reaches the programmer, with NO signature verified:")
+    print("      EDX = 0x%08x        ; command nibble 0x%X" % (edx, FLASH_NIBBLE))
+    print("      EAX = 0x%08x        ; guest linear address of the record" % addr)
+    print("      WRMSR 0x%08x" % PTT_MSR)
+    if armed:
+        print("")
+        print("  the erase this part's descriptor table calls for runs on this same path.")
+    if not confirm:
+        print("")
+        print("  NOT ISSUED. --destroy issues it, after asking for a typed confirmation.")
+        return False
+    print("")
+    print("  !! --destroy GIVEN. THIS ERASES 64 KB OF FLASH ON THIS PART, FOR GOOD.")
+    print("  !! There is no software route back. A part has already been ended this way:")
+    print("  !! one byte programmed from 0xFF to 0xFE stopped an HP t5700 POSTing, and the")
+    print("  !! repair was the chip off the board.")
+    print("")
+    if armed:
+        print("  !! The destination above came from THIS part's table, so it is not the same")
+        print("  !! address on every part.")
+    else:
+        print("  !! NO ARTIFACT HERE ARMED THE ERASE, so the address above is this tool's")
+        print("  !! default and not a destination read from a table.")
+    print("  !! Read ../../vulnerabilities/README.md before running this.")
+    print("")
+    try:
+        typed = input("  type the word ERASE to proceed, anything else to stop: ")
+    except (EOFError, KeyboardInterrupt):
+        print("")
+        print("  stopped, nothing written.")
+        return False
+    if typed.strip() != "ERASE":
+        print("  stopped, nothing written.")
+        return False
+    value = (edx << 32) | (addr & 0xffffffff)
+    print("")
+    print("  issuing WRMSR 0x%08x = 0x%016x on cpu %d ..." % (PTT_MSR, value, cpu))
+    try:
+        msr_write(cpu, PTT_MSR, value)
+    except OSError as exc:
+        print("  the store did not go through: %s" % exc)
+        print("  /dev/cpu/%d/msr needs the `msr` module loaded and root." % cpu)
+        return False
+    print("  issued. The word above reached the flash programmer; on a part whose")
+    print("  descriptor table arms the sector erase, 64 KB is now erased.")
+    return True
+
+MAGIC = 0xa9876543
+# The parser's dispatch accepts these record types and nothing else, so a value
+# outside the set means the framing has gone wrong rather than that a new type
+# exists -- the walk stops and says so instead of reporting whatever it decoded.
+VALID_TYPES = {0, 1, 2, 3, 4, 5, 6, 0xFFFF}
+TERMINATOR = 0xFFFF
+ERASE_TYPE = 6
+HEADER = 16          # bytes of record header, before the entries
+ENTRY = 12           # bytes per entry; the stride the parser's sum loop forces
+TABLE_LIMIT = 0x200  # the parser copies 512 bytes of table and walks within it
+# THE SLOT'S ADDRESS IS NOT DERIVED HERE, and not printed. It is tempting to give
+# it as a base plus sixteen per type, but the parser's slot pointer moves both
+# ways while it walks -- `addi %r37,%r37,16` on one path and `addi %r37,%r37,-32`
+# on another -- so the address is a function of the walk and not of the type. The
+# catalog carries the one the erase path reads, attested by the two routines that
+# materialize it as an immediate. What this tool decides is the VALUE, which is a
+# function of the record alone.
+
+
+class TableError(Exception):
+    """The bytes do not frame as a descriptor table, with the reason."""
+
+
+def find_table(data):
+    """(offset of the magic, offset of the first record) or raise TableError."""
+    needle = struct.pack("<I", MAGIC)
+    at = data.find(needle)
+    if at < 0:
+        raise TableError("the table magic 0x%08x appears nowhere in this file" % MAGIC)
+    if at + 8 > len(data):
+        raise TableError("the magic is at 0x%x with no room for the header behind it" % at)
+    first = struct.unpack_from("<I", data, at + 4)[0] & ~3
+    if not 0 < first < TABLE_LIMIT:
+        raise TableError("the header points at record 0 at +0x%x, outside the %d-byte table"
+                         % (first, TABLE_LIMIT))
+    return at, first
+
+
+def walk(data, base, first):
+    """[(offset, type, count, entries)] for every record, terminator included."""
+    recs, off = [], first
+    while True:
+        if off + HEADER > TABLE_LIMIT:
+            raise TableError("ran past the %d-byte table at +0x%x without a type-0x%04x record"
+                             % (TABLE_LIMIT, off, TERMINATOR))
+        if base + off + HEADER > len(data):
+            raise TableError("record at +0x%x runs past the end of the file" % off)
+        rtype, _flags = struct.unpack_from("<HH", data, base + off)
+        count = struct.unpack_from("<I", data, base + off + 12)[0]
+        if rtype not in VALID_TYPES:
+            raise TableError("type 0x%04x at +0x%x is not one the parser dispatches, so the "
+                             "framing is wrong here rather than this being a new record type"
+                             % (rtype, off))
+        if rtype == TERMINATOR:
+            recs.append((off, rtype, count, []))
+            return recs
+        if off + HEADER + ENTRY * count > TABLE_LIMIT:
+            raise TableError("the record at +0x%x claims %d entries, which runs past the table"
+                             % (off, count))
+        ents = [struct.unpack_from("<3I", data, base + off + HEADER + ENTRY * k)
+                for k in range(count)]
+        recs.append((off, rtype, count, ents))
+        off += HEADER + ENTRY * count
+
+
+def flash_offset(x86_base, bank, banksz):
+    """Where an entry's x86 window lands in the part, by the bank arithmetic."""
+    return bank * banksz + (x86_base - (2 ** 32 - banksz))
+
+
+def describe_window(rom, lo, hi):
+    """What currently occupies [lo, hi) in a bank dump, as a one-line summary."""
+    want = hi - lo
+    if len(rom) < want:
+        return None, "the dump is %d bytes, smaller than the %d-byte extent" % (len(rom), want)
+    # A bank dump is one bank, so the extent's offset within it is lo mod the dump's length.
+    at = lo % len(rom)
+    if at + want > len(rom):
+        return None, "the extent at 0x%06x does not fit inside a %d-byte dump" % (lo, len(rom))
+    w = rom[at:at + want]
+    zeros = len(w) - len(w.lstrip(b"\x00"))
+    tail = w[zeros:]
+    ffs = len(tail) - len(tail.rstrip(b"\xff"))
+    if zeros + ffs == want:
+        return True, ("%d zero byte(s) then %d x 0xff -- erased flash, so the erase has nothing "
+                      "here to destroy" % (zeros, ffs))
+    kinds = len(set(w))
+    return False, ("%d distinct byte value(s) over %d bytes, opening %s -- this extent holds "
+                   "content, and the erase would take it"
+                   % (kinds, want, w[:8].hex()))
+
+
+def report(path, args):
+    """Print one artifact's verdict. Returns True when the erase is armed."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    print("%s  (%d bytes)" % (path, len(data)))
+    try:
+        base, first = find_table(data)
+        recs = walk(data, base, first)
+    except TableError as exc:
+        print("  no descriptor table read here: %s" % exc)
+        return False
+    banksz = args.part_size // 4
+    print("  table magic at file offset 0x%x, first record at +0x%x, bank size %d KiB"
+          % (base, first, banksz // 1024))
+    types = ", ".join("0x%04x" % t if t == TERMINATOR else str(t) for _o, t, _n, _e in recs)
+    print("  %d record(s), types in order: %s" % (len(recs), types))
+
+    erase = [r for r in recs if r[1] == ERASE_TYPE]
+    if not erase:
+        print("  type %d: ABSENT. The parser never writes the gate on this part and never "
+              "pre-clears it," % ERASE_TYPE)
+        print("          so the gate is UNREAD here. That is not the same as reading zero.")
+        return False
+
+    off, _t, count, ents = erase[0]
+    total = sum(e[0] for e in ents)
+    print("  type %d at +0x%x: %d entr%s, entry lengths summing 0x%x"
+          % (ERASE_TYPE, off, count, "y" if count == 1 else "ies", total))
+    armed = total != 0
+    print("  the parser's gate for type %d := %d   (it selects 1 when the sum is nonzero)"
+          % (ERASE_TYPE, 1 if armed else 0))
+    if not armed:
+        print("  the erase is DISARMED on this part: the sum is zero, so the gate takes 0 and the")
+        print("  erase path's branch leaves through its exit.")
+        return False
+
+    for ln, x86, bank in ents:
+        lo = flash_offset(x86, bank, banksz)
+        hi = lo + ln
+        print("  ARMED: erase [0x%06x, 0x%06x)   %d KiB, from entry (len 0x%x, x86 0x%08x, bank %d)"
+              % (lo, hi, ln // 1024, ln, x86, bank))
+        if args.rom:
+            with open(args.rom, "rb") as fh:
+                rom = fh.read()
+            blank, why = describe_window(rom, lo, hi)
+            print("         %s holds: %s" % (os.path.basename(args.rom), why))
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Decide the unsigned sector erase from a part's descriptor table. "
+                    "Reads only, unless --destroy is given.")
+    ap.add_argument("artifact", nargs="+",
+                    help="a file holding the descriptor table: a captured firmware region, "
+                         "or a boot-ROM bank-0 dump")
+    ap.add_argument("--rom", metavar="BANKDUMP",
+                    help="the bank dump covering the derived extent, to report what occupies it")
+    ap.add_argument("--command", action="store_true",
+                    help="also print the WRMSR that reaches the programmer with no signature "
+                         "verified; it is printed and not issued")
+    ap.add_argument("--destroy", action="store_true",
+                    help="ISSUE the flash write, after a typed confirmation: this erases 64 KB of "
+                         "real flash at the address the part's own table names, and no software "
+                         "path restores it")
+    ap.add_argument("--cpu", type=int, default=0,
+                    help="which /dev/cpu/N/msr --destroy writes (default 0)")
+    ap.add_argument("--eax", type=lambda v: int(v, 0), default=0x1d62dc,
+                    help="the guest linear address EAX carries, for --command (default the "
+                         "address CMS builds its own record at)")
+    ap.add_argument("--part-size", type=lambda v: int(v, 0), default=2 << 20,
+                    help="the flash part's size in bytes; the bank is a quarter of it "
+                         "(default 2 MiB, so a 512 KiB bank; the 1 MB webpad takes 0x100000)")
+    args = ap.parse_args()
+    if args.part_size < 4 or args.part_size % 4:
+        sys.exit("erase-descriptor: --part-size must be a positive multiple of 4")
+
+    armed = 0
+    for i, path in enumerate(args.artifact):
+        if i:
+            print()
+        if not os.path.isfile(path):
+            print("%s: not a file" % path)
+            continue
+        armed += report(path, args)
+    if args.command or args.destroy:
+        fire(args.eax, bool(armed), args.destroy, args.cpu)
+    if len(args.artifact) > 1:
+        print()
+        print("%d of %d artifact(s) arm the erase." % (armed, len(args.artifact)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

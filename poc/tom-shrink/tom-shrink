@@ -1,0 +1,222 @@
+#!/usr/bin/env python
+"""tom-shrink -- move CMS's reservation boundary and show the range it hid is ordinary DRAM.
+
+The north bridge at 00:00.0 holds CMS's reservation size in a 16-bit configuration field at
+offset 0x4c, counted in 64 KiB units, with the boundary it computes readable at 0x4a. A smaller
+reservation RAISES that boundary, and the physical range between the old boundary and the new one
+answers guest reads and writes. The field is restored before this script exits, and it returns to
+its shipped value at every boot anyway.
+
+    sudo python tom-shrink                      # read the geometry, write nothing
+    sudo python tom-shrink --expose 0x0080      # shrink, probe the band, restore
+    sudo python tom-shrink --restore 0x0180     # put a value back after a crash
+
+Runs under Python 2.6 and later, which is what these parts carry.
+
+WHAT IT DOES NOT DO. It does not read CMS's image: moving the boundary clears part of the range
+it exposes, so the band reads back as whatever the move left, and this script reports that
+sample rather than claiming contents. THE CLEARING HAS A FLOOR AND THIS SENTENCE USED TO MISS
+IT: the measurement it rests on is 64 of 64 address-keyed words surviving at `0x07000800` and 0
+of 64 at `0x07300800` in one round trip, which puts the boundary at the first megabyte above
+stock TOM. Below that, `[TOM, TOM + 1 MiB)` keeps what it held -- which on one part is the
+resident SMM handler, read back byte-identical with the aperture closed. It writes one configuration field and no other state, it never
+touches flash, and it does not reset the part.
+"""
+import argparse, mmap, os, re, struct, sys
+
+TRANSMETA = 0x1279
+CFG = "/sys/bus/pci/devices/%s/config"
+CMSMEM = 0x4c                       # the reservation size, 16-bit, 64 KiB units
+TOM = 0x4a                          # the top of memory the reservation computes, same units
+UNIT = 1 << 16
+
+
+def cfg_open(dev, write):
+    path = CFG % dev
+    try:
+        return os.open(path, os.O_RDWR if write else os.O_RDONLY)
+    except EnvironmentError as exc:
+        if write and os.path.exists(path):
+            sys.exit("cannot open %s for writing: run as root" % path)
+        sys.exit("%s: %s -- this runs on the part itself, as root" % (path, exc.strerror))
+
+
+def cfg_word(fd, off):
+    os.lseek(fd, off, os.SEEK_SET)
+    return struct.unpack("<H", os.read(fd, 2))[0]
+
+
+def put_word(fd, off, value):
+    os.lseek(fd, off, os.SEEK_SET)
+    os.write(fd, struct.pack("<H", int(value) & 0xffff))
+
+
+def identify(fd, dev):
+    vendor = cfg_word(fd, 0x00)
+    if vendor != TRANSMETA:
+        sys.exit("%s is vendor 0x%04x, not Transmeta (0x%04x). The field this writes is the "
+                 "Transmeta north bridge's; aim --device at it." % (dev, vendor, TRANSMETA))
+    return cfg_word(fd, 0x02)
+
+
+def os_memory_top(path="/proc/iomem"):
+    """The top of what the OS was handed, for comparison with the boundary register.
+
+    NOT the boundary. On a TM5900 appliance reserving 24 MiB this reads 0x3e7d0000 against a
+    boundary of 0x3e800000 -- 192 KiB of the range below the boundary is not labeled System RAM,
+    so a band computed from this would sit 192 KiB low. The register at 0x4a is what decides.
+    """
+    top = None
+    try:
+        for line in open(path):
+            mo = re.match(r"\s*([0-9a-f]+)-([0-9a-f]+)\s*:\s*System RAM", line)
+            if mo:
+                end = int(mo.group(2), 16)
+                top = end + 1 if top is None else max(top, end + 1)
+    except EnvironmentError:
+        return None
+    return top
+
+
+def _grab(fd, addr, n):
+    """seek+read, then mmap: a kernel built with CONFIG_STRICT_DEVMEM refuses the read and
+    accepts the mapping, and `os.pread` arrived in Python 3.3 where a guest of this era carries 2.6."""
+    try:
+        os.lseek(fd, addr, os.SEEK_SET)
+        data = os.read(fd, n)
+        if len(data) == n:
+            return data, "read"
+    except EnvironmentError:
+        pass
+    page = addr - (addr % mmap.PAGESIZE)
+    off = addr - page
+    length = mmap.PAGESIZE * (((off + n - 1) // mmap.PAGESIZE) + 1)
+    m = mmap.mmap(fd, length, mmap.MAP_SHARED, mmap.PROT_READ, offset=page)
+    try:
+        return m[off:off + n], "mmap"
+    finally:
+        m.close()
+
+
+def sample_band(path, base, count, stride):
+    """Read 16 bytes every `stride` from `base`, as {byte: occurrences}, or a reason it did not."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except EnvironmentError as exc:
+        return None, None, "%s: %s" % (path, exc.strerror)
+    out, how = {}, None
+    try:
+        for i in range(count):
+            at = base + i * stride
+            try:
+                chunk, how = _grab(fd, at, 16)
+            except EnvironmentError as exc:
+                return None, None, ("neither a read nor a mapping of 0x%08x was accepted (%s)"
+                                    % (at, exc.strerror))
+            if len(chunk) != 16:
+                return None, None, "0x%08x returned %d bytes" % (at, len(chunk))
+            for b in bytearray(chunk):
+                out[b] = out.get(b, 0) + 1
+    finally:
+        os.close(fd)
+    return out, how, None
+
+
+def report_sample(counts):
+    total = sum(counts.values())
+    print("    %d bytes sampled, %d distinct value(s)" % (total, len(counts)))
+    rows = sorted(counts.items(), key=lambda kv: -kv[1])[:4]
+    for value, n in rows:
+        print("      0x%02x  %d  (%.1f%%)" % (value, n, 100.0 * n / total))
+    if len(counts) == 1:
+        print("    one value across the whole sample, which is what the boundary move leaves: "
+              "the shrink presents the band, it does not hand over what CMS had there")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Move CMS's reservation boundary and probe the "
+                                             "range it hid.")
+    ap.add_argument("--device", default="0000:00:00.0", help="the north bridge's PCI address")
+    ap.add_argument("--expose", metavar="FIELD",
+                    help="shrink the reservation to this field value (e.g. 0x0080), probe the "
+                         "band, then restore. Without it nothing is written")
+    ap.add_argument("--restore", metavar="FIELD",
+                    help="write this field value and exit, for a part left shrunk by a crash")
+    ap.add_argument("--hold", action="store_true",
+                    help="with --expose, leave the reservation shrunk instead of restoring it, "
+                         "for a tool that works in the band afterwards")
+    ap.add_argument("--samples", type=int, default=64,
+                    help="16-byte samples to spread across the band (default 64)")
+    ap.add_argument("--mem", default="/dev/mem", help="the physical-memory device to read")
+    a = ap.parse_args()
+
+    if a.restore:
+        fd = cfg_open(a.device, True)
+        identify(fd, a.device)
+        put_word(fd, CMSMEM, int(a.restore, 0))
+        print("0x4c := 0x%04x, reads back 0x%04x"
+              % (int(a.restore, 0), cfg_word(fd, CMSMEM)))
+        return 0
+
+    fd = cfg_open(a.device, bool(a.expose))
+    device = identify(fd, a.device)
+    stock = cfg_word(fd, CMSMEM)
+    size = stock * UNIT
+    print("north bridge %s: Transmeta 0x%04x:0x%04x" % (a.device, TRANSMETA, device))
+
+    tom = cfg_word(fd, TOM) * UNIT
+    print("0x4c = 0x%04x -> %d MiB reserved; 0x4a = 0x%04x -> the boundary is at 0x%08x, so "
+          "installed DRAM tops at 0x%08x"
+          % (stock, size >> 20, tom // UNIT, tom, tom + size))
+    seen = os_memory_top()
+    if seen is not None and seen != tom:
+        print("    /proc/iomem tops out at 0x%08x, %d KiB below the boundary: the range between "
+              "them is not labeled System RAM, and the register is what places the band"
+              % (seen, (tom - seen) // 1024))
+
+    if not a.expose:
+        print("nothing written. --expose FIELD shrinks the reservation and probes the band")
+        return 0
+
+    want = int(a.expose, 0)
+    if want >= stock:
+        sys.exit("0x%04x is not smaller than the current 0x%04x, so it exposes nothing"
+                 % (want, stock))
+    print("0x4c := 0x%04x -> %d MiB reserved" % (want, (want * UNIT) >> 20))
+    try:
+        put_word(fd, CMSMEM, want)
+        read_back = cfg_word(fd, CMSMEM)
+        if read_back != want:
+            print("  0x4c reads 0x%04x after the write, not 0x%04x" % (read_back, want))
+        # THE BAND IS BOUNDED BY TWO READS OF 0x4a, before the write and after it, so nothing
+        # about where it sits is computed from a guess.
+        new_tom = cfg_word(fd, TOM) * UNIT
+        if new_tom <= tom:
+            print("  0x4a reads 0x%04x against 0x%04x before the write: a smaller reservation "
+                  "RAISES the top of memory, so this did not expose a band"
+                  % (new_tom // UNIT, tom // UNIT))
+            return 1
+        print("  0x4a = 0x%04x -> the band 0x%08x-0x%08x (%d MiB) is now guest DRAM"
+              % (new_tom // UNIT, tom, new_tom - 1, (new_tom - tom) >> 20))
+        stride = max(16, (new_tom - tom) // max(1, a.samples))
+        counts, how, why = sample_band(a.mem, tom, a.samples, stride)
+        if why:
+            print("  the band was not sampled -- %s" % why)
+        else:
+            print("    sampled through %s" % how)
+            report_sample(counts)
+    finally:
+        if a.hold:
+            print("0x4c left at 0x%04x, reads back 0x%04x. The band stays addressable until the "
+                  "next boot; `--restore 0x%04x` ends it now"
+                  % (want, cfg_word(fd, CMSMEM), stock))
+        else:
+            put_word(fd, CMSMEM, stock)
+            back = cfg_word(fd, CMSMEM)
+            print("0x4c restored to 0x%04x, reads back 0x%04x%s"
+                  % (stock, back, "" if back == stock else "  -- IT DID NOT TAKE"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

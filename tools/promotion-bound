@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# promotion-bound -- read or set how many times CMS interprets a code site before translating it.
+#
+# usage: promotion-bound [-h] [--at ADDR] [--expect WORD] [--part NAME] [--track NAME]
+#                        {get,set,reset} [VALUE]
+#
+#   promotion-bound get                 what the byte holds now
+#   promotion-bound set 0x3f            raise it
+#   promotion-bound reset               back to the stock 0x0f
+#
+#   --at <addr>      the bound byte, default 0x00191f58 (CMS 4.5.2)
+#   --expect <word>  for `get`: the word you believe the byte holds, default 0x0000000f
+#   --part, --track  passed through to cms-mem.sh
+#
+# EVERY SUBCOMMAND HERE STORES, INCLUDING `get`. The primitive this drives has no read: a call
+# hands the cell a word and returns what the cell held before that word landed, which is why a read
+# has to say what it expects to find (`cms-mem.sh`, and `op` in `cms-rw`). So a `get` of a byte
+# whose value is not known takes TWO calls -- the first displaces the probe's word and reports what
+# was there, the second stores that word back, and the second call's own readback is what shows the
+# first store landed -- and for the length of one call the byte holds the probe. `--expect 0x3f` on
+# a part already raised to 0x3f makes `get` one call that moves nothing, since a probe equal to the
+# content stores the value the cell already holds. `set` and `reset` are ONE call each, and the
+# probe is the value asked for: the store that reads the byte is the store that sets it.
+#
+# WHY THIS MATTERS FOR A NEW INSTRUCTION. CMS interprets a code site a fixed number of times and
+# then translates it, and a translation made before the decode table was patched does not contain
+# the new instruction -- so a loop over a freshly installed opcode works for the first N
+# executions and then raises #UD. The byte is that N.
+#
+# MEASURED, on a 4.5.2 part at A = 0x00191f58:
+#
+#     byte    executions honored        a 16-execution run succeeds
+#     0x0f    14-15  (stock)            3 of 30
+#     0x3f    62                        29 of 30
+#     0x7f    no limit reached in 1000       --
+#     0xff    no limit reached in 1000       --
+#
+# The step at 0x0f sits between 14 and 15 executions, and the byte holds 15: the table's range is
+# where 30 runs put the threshold and 15 is what the byte states, the same one-apart pair the 0x3f
+# row makes below, so `get`'s `about 15 executions` and this row's `14-15` are one number. 0x7f and
+# 0xff not capping at 127 and 255 fits a SIX-BIT counter, and the disassembly settles it rather
+# than these four points: `andi %r42,%r43,63` masks the count and the comparison is against
+# count + 1, which tops out at 64, so a bound ABOVE 64 is never reached while 64 itself is met on
+# the 64th execution, with 63 honored -- the table above reads 0x3f as 62 honored and the
+# performance chapter reads it as promoting at 63, so the threshold is the execution that promotes.
+# The promotion chapter carries that pair of operations.
+#
+# THE COST OF RAISING IT is not uniform and changes sign by workload. At 0xff, where promotion is
+# removed outright, a translation-limited loop ran about 56x slower and an SSH session that
+# completes in 2 s took about 32 s. At 0x3f, where promotion still happens and is only later, a
+# compile cost 14% more and the program under test ran FASTER -- 54-62 ms against 101 ms. Do not
+# carry a 0xff figure to a 0x3f change.
+#
+# TWO WAYS A SITE GETS ITS INTERPRETED BUDGET BACK, and they are different mechanisms:
+#   * `sync; echo 3 > /proc/sys/vm/drop_caches` clears the count at the address that has one.
+#     Measured as an A-B-A on one inode at one address: 0 of 8 runs succeed unflushed, 8 of 8 with
+#     a flush before each, 0 of 8 unflushed again.
+#   * recompiling to a NEW address supplies an address with no count against it. A recompile that
+#     lands the loop at the same address should NOT restore the budget; that has not been run.
+# Raising this byte is neither of those -- it changes how large the budget is, not whose it is.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+CMSMEM="$HERE/cms-mem.sh"
+AT=0x00191f58
+STOCK=0x0000000f
+EXPECT=$STOCK                  # what `get` probes with, and so what it leaves if the cell differs
+# The bound cell's +8 and +12, read certified on hardware: 0x191f60 holds 0 and 0x191f64 holds 6.
+PAIR8=0x00000000
+PAIR12=0x00000006
+PASS=()
+
+die  () { echo "promotion-bound: $*" >&2; exit 2; }
+# THE HEADER'S EXTENT, NOT A LINE NUMBER. `sed` stops at the first line that is not a comment, so
+# the block defines its own end and a paragraph added above cannot cut the help off mid-sentence
+# while still exiting 0.
+usage() { sed -n '2,/^[^#]/p' "$0" | sed '/^[^#]/d; s/^# \{0,1\}//; s/^#$//'; exit "${1:-2}"; }
+
+[ -x "$CMSMEM" ] || die "cms-mem.sh is not beside this tool at $CMSMEM"
+
+CMD=${1:-}; [ -n "$CMD" ] || usage; shift || true
+VAL=
+while [ $# -gt 0 ]; do
+    case $1 in
+      --at)    [ $# -ge 2 ] || die "--at needs a value"; AT=$2; shift 2 ;;
+      --expect) [ $# -ge 2 ] || die "--expect needs a value"
+                case $2 in 0x*|0X*) : ;; *) die "--expect must be hex with a 0x prefix, got '$2'" ;; esac
+                EXPECT=$(printf '0x%08x' "$2") || die "could not parse '$2' as a number"; shift 2 ;;
+      --part)  [ $# -ge 2 ] || die "--part needs a value";  PASS+=(--part "$2");  shift 2 ;;
+      --track) [ $# -ge 2 ] || die "--track needs a value"; PASS+=(--track "$2"); shift 2 ;;
+      -h|--help) usage 0 ;;
+      --*) die "unknown option $1" ;;
+      *) [ -z "$VAL" ] || die "one value at a time, got '$VAL' and '$1'"; VAL=$1; shift ;;
+    esac
+done
+
+# ONE CALL, WHICH STORES ITS PROBE AND RETURNS WHAT THE CELL HELD FIRST. Sets PROBE_WORD to that
+# word, PROBE_ST to cms-mem.sh's status -- 0 when the cell already held the probe and nothing moved,
+# 1 when the probe displaced something -- and PROBE_OUT to the driver's line.
+probe () {                      # probe <0xword>
+    PROBE_OUT=$("$CMSMEM" read "$AT" "$1" $PAIR8 $PAIR12 "${PASS[@]+"${PASS[@]}"}" 2>&1); PROBE_ST=$?
+    case $PROBE_OUT in
+      # The guard decides AFTER the store: `op` in cms-rw writes before it checks the neighbors, so
+      # a failure here means the probe landed at whatever line the leaf named and the guard could
+      # not confirm which one that was.
+      *"NOT CERTIFIED"*) echo "$PROBE_OUT" >&2
+                         die "the aim guard failed, so $1 was stored at a line this tool cannot
+    name and the byte at $AT was not read. Check --at before calling again." ;;
+    esac
+    PROBE_WORD=$(printf '%s\n' "$PROBE_OUT" \
+                 | sed -n 's/^vget  *[0-9a-f]* .*= \([0-9a-f]\{8\}\).*/\1/p' | head -1)
+    [ -n "$PROBE_WORD" ] || { echo "$PROBE_OUT" >&2; die "no word came back from the probe"; }
+}
+
+# Leaves the byte holding what it held before this tool ran, and sets CELL_WORD to that word. The
+# second call is both the restore and the check on the first: a cell that reads the probe back is
+# one the first store reached, and a cell that still reads its own word is one the store did not.
+read_cell () {
+    CELL_STUCK=; CELL_MOVED=
+    probe "$EXPECT"
+    if [ "$PROBE_ST" = 0 ]; then CELL_WORD=$PROBE_WORD; return 0; fi
+    [ "$PROBE_ST" = 1 ] || { echo "$PROBE_OUT" >&2; die "status $PROBE_ST from the probe at $AT"; }
+    local displaced=$PROBE_WORD
+    probe "0x$displaced"
+    case $PROBE_ST in
+      1) if [ "$PROBE_WORD" = "$(printf '%08x' "$EXPECT")" ]; then
+             CELL_WORD=$displaced           # the probe landed, and this call put the old word back
+             CELL_MOVED=1; return 0
+         fi
+         echo "$PROBE_OUT" >&2
+         die "the byte read 0x$displaced and then 0x$PROBE_WORD, which is neither the probe nor the
+    word it displaced. 0x$displaced is stored there now and something else is writing this cell." ;;
+      0) CELL_WORD=$displaced               # the probe never landed, so nothing moved the cell
+         CELL_STUCK=1; return 0 ;;
+      *) echo "$PROBE_OUT" >&2; die "status $PROBE_ST from the restore at $AT" ;;
+    esac
+}
+
+case $CMD in
+
+get)
+    [ -z "$VAL" ] || die "get takes no value"
+    read_cell
+    now=$CELL_WORD
+    printf '%s holds 0x%s' "$AT" "$now"
+    case $now in
+      0000000f) echo "  -- stock: about 15 executions before a site is translated" ;;
+      0000003f) echo "  -- raised: about 63 executions" ;;
+      0000007f|000000ff) echo "  -- above 64, which the counter cannot reach: no promotion" ;;
+      *) echo "" ;;
+    esac
+    # On stderr, because it is about this tool and not about the byte.
+    [ -z "$CELL_MOVED" ] || echo "promotion-bound: it held $EXPECT for one call; --expect 0x$now reads it without that" >&2
+    [ -z "$CELL_STUCK" ] || echo "promotion-bound: $EXPECT did not land here, so the read moved nothing -- and neither will a set" >&2 ;;
+
+set|reset)
+    if [ "$CMD" = reset ]; then
+        [ -z "$VAL" ] || die "reset takes no value"
+        VAL=$STOCK
+    else
+        [ -n "$VAL" ] || die "set needs a value, e.g. 0x3f"
+        case $VAL in 0x*|0X*) : ;; *) die "the value must be hex with a 0x prefix, got '$VAL'" ;; esac
+    fi
+    # Normalize to the 8 hex digits the primitive wants.
+    VAL=$(printf '0x%08x' "$VAL") || die "could not parse '$VAL' as a number"
+    # ONE STORE, OF THE WORD ASKED FOR. The probe a call sends is what the cell is left holding, so
+    # probing with the new value IS the write, and the call returns the word it displaced. The
+    # earlier shape read the byte first to learn a claim for a following write -- and that read
+    # stored the stock word, which performed a `reset` by itself and left the write presenting a
+    # claim its own pre-read had just invalidated, printing REFUSED with the change complete.
+    probe "$VAL"
+    case $PROBE_ST in
+      0) echo "$AT already holds $VAL" ;;
+      1) echo "$AT: 0x$PROBE_WORD -> $VAL" ;;
+      *) echo "$PROBE_OUT" >&2; die "status $PROBE_ST storing $VAL at $AT" ;;
+    esac ;;
+
+-h|--help|help) usage 0 ;;
+*) die "unknown command '$CMD' -- one of get, set, reset" ;;
+esac

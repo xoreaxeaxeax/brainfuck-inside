@@ -1,0 +1,1628 @@
+#!/usr/bin/env python3
+"""cms-dis -- disassemble the native VLIW operations in a Transmeta CMS image.
+
+    python3 tools/cms-dis cms-4.4.0#3.image 0x0f6500-0x0f6540
+    python3 tools/cms-dis cms-4.5.2.image --words 0x18d4f4-0x18d8f4
+    python3 tools/cms-dis cms-4.4.0#3.image --build
+
+A bundle decoder for the native instruction set a Transmeta CPU executes, written against the
+images themselves. The bundle format, the operand fields and every mnemonic here were read off
+these images and, for the ones marked as measured, off live parts; `references/` states what each
+name rests on and what each one does not settle. It identifies the build from the image's bytes,
+sets the decode bounds from it, and prints any address range: two operations to a line share one
+128-bit bundle and issue together.
+
+Python 3.8+, standard library only. No hardware and no network: the image you supply is the
+whole input. An opcode the project has not named prints as its raw 9-bit value, and the
+mnemonics it has are embedded in this file -- `references/` states what each one rests on.
+
+GENERATED FILE. It is derived from the working copies of the disassembler, the dispatch walk and
+the routine analysis by a generator, and a hand edit here is lost the next time that runs. Change
+the working copies instead.
+"""
+import json
+import os
+import re
+import struct
+import sys
+from collections import defaultdict
+
+ALU1_SEL_NON_MEMBER = frozenset((0x1C8,))
+
+
+def load_base(path):
+    """The container header's +0x24 load address -- a RUNTIME address, which is why it
+    may exceed the (compressed) container's own length.
+
+    Pass the `.cru` container, not a decompressed `.image`: the payload carries no header.
+    """
+    d = open(path, "rb").read()
+    if len(d) < 0x30:
+        return None
+    v = struct.unpack_from("<I", d, 0x24)[0]
+    if not (0x10000 <= v < 0x1000000) or v & 0xFFF:
+        return None
+    return v
+
+
+CODE_START = 0x8E000
+DATA_START = 0x1823F0
+
+KNOWN_BUILDS = {
+    "9c71d970c916fbc3279e173ec46f56e801dedc9815ddb72520202c12cb66c39c": "4.4.03",
+    "903f63f8182dcb5d0885114a78420699034e3c74c7064549e5a404b675366a16": "4.4.1",
+    "b2cbe3330bb941a2133645677392542f0701cc283bb20f939a8b931a596e39bb": "4.3.4",
+    "b99f03b7d53c829455b9525426c867a402d8891f35a7a21443e74e8b155d8958": "4.2.6",
+    "ccbae93689d217d90855becdc3ebacb199436a1f45b228b7b1021c38f5bdee91": "4.1.7",
+    "887eadf879d090b0396a5d97d36d97dd3f54d99a2c2110fd7ebd85534582b91f": "4.5.2",   # unpack452 cell814=0
+    "f4ab04463e4b419eead23a480c0e110b13bf911f098d960f5f8ef622a1994734": "4.5.2-cell814=1",
+    "1040e9d284b666888e9f05922b8b98e516cde5c9f76509c06b8b547eea2e1dfc": "4.5.2-stub",  # unpack452's packed payload at 0x280000
+}
+BUILD_BOUNDS = {"4.4.03": (0x8E000, 0x1823F0), "4.4.1": (0x8E000, 0x182830), "4.3.4": (0x7D000, 0x1833F0),
+                "4.2.6": (0x8E000, 0x174F70), "4.1.7": (0x8E000, 0x1776F0), "4.5.2": (0x8E000, 0x189C00),
+                "4.5.2-stub": (0x280000, 0x2815D0),
+                "4.5.2-cell814=1": (0x8E000, 0x189C00)}
+
+
+def identify_build(data):
+    """The CMS build of an image's bytes, from KNOWN_BUILDS, or "unknown"."""
+    import hashlib
+    return KNOWN_BUILDS.get(hashlib.sha256(data).hexdigest(), "unknown")
+
+ALU_FILLER_OP = 0x14B
+LSU_FILLER_OP = 0x03B
+ALU_FILLER_OP_2 = 0x148
+
+LSU_FILLER_OP_2 = 0x02C
+
+
+def _nop_fix(which):
+    """Is the filler-recognition fix for this slot enabled? Default YES.
+
+        TMDIS_LEGACY_ALU_NOP=1      restore the pre-fix ALU behavior
+        TMDIS_LEGACY_LSU_NOP=1      restore the pre-fix LSU behavior
+        TMDIS_ALU_FILLER_2_FIX=0        the same thing, for commands written while it was opt-in
+        TMDIS_LSU_FILLER_2_FIX=0        likewise
+
+    Honoring the old `=0` spelling matters: a saved command carrying it was asking for the old
+    behavior, and silently giving it the new behavior is how a stale command stops meaning what it
+    says. `=1` on the old spelling is a no-op now rather than an error, which is what it should be.
+    """
+    if os.environ.get("TMDIS_LEGACY_%s_NOP" % which) == "1":
+        return False
+    if (os.environ.get("TMDIS_%s_FILLER_2_FIX" % which) == "0"
+            or os.environ.get("TMDIS_%s_NOP2_FIX" % which) == "0"):
+        return False
+    return True
+
+
+ALU_FILLER_2_FIX = _nop_fix("ALU")
+LSU_FILLER_2_FIX = _nop_fix("LSU")
+
+
+IMM32_MASK, IMM32_VALUE = 0x183, 0x183
+
+# Width field (word bits 0..1). Suffix "" for the 32-bit default; w=0 keeps an explicit
+# spelling rather than being silently dropped, because its byte count is undetermined. The
+# field truncates the destination write and preserves the bytes it does not cover: at w=1 the
+# low byte, at w=2 the low two, at w=3 all four. At w=0 all 32 bits of a 32-bit register are
+# written, which a wider write and an exactly-as-wide one both do, so `.w0` is not `.64` on
+# that evidence -- even though this program's own string pool holds `.8`, `.16`, `.32` and
+# `.64` and the other three are pinned.
+
+WIDTH_SUFFIX = {0: ".w0", 1: ".b", 2: ".h", 3: ""}
+
+
+def is_imm_form(op, slot=None):
+    """True if an **ALU** opcode uses the immediate operand form.
+
+      * 0x050 (ld) and 0x044 (st) -- register-form, rb IS the address register --
+        have that register defined in the previous 6 bundles at 78.1% / 79.2%,
+        against shuffle nulls of ~23%: a 3.4x separation.
+      * 0x053, 0x047 and 0x043 sit at 9.4% / 8.6% / 20.1% against their OWN nulls of
+        12.2% / 10.7% / 19.2% -- at or BELOW chance. Their `imm8>>2` has no
+        relationship to the surrounding code, because it is not a register.
+      * Corroborated without the def-use relation: 0x050/0x044 read width 3 (the
+        32-bit default) at 76%/81%, while 0x053/0x047 are roughly FLAT across 0-3,
+        which a real access width cannot be.
+    """
+    if slot == "LSU":
+        raise ValueError(
+            "is_imm_form() called on an LSU op (0x%03x). Read the selector from ra on "
+            "loads / rd on stores. For the address: on a REGISTER-form LSU op (low 2 bits "
+            "not 3) it is rb. On an IMMEDIATE-form one -- 0x053, 0x047, 0x043, 0x08b, "
+            "0x08f, 0x093 -- there is NO address register: the low 8 bits are an 8-bit "
+            "immediate selecting a static slot in the selector's space." % op)
+    return (op & 3) == 3
+
+
+REGNAMES = ["%%r%d" % i for i in range(64)]
+REGNAMES[47] = "%sp"            # ABI convention here, not a vendor mnemonic
+REGNAMES[62] = "%sink"          # vendor
+REGNAMES[63] = "%zero"          # vendor
+SR_BANK = {0x060: (0, "rd"), 0x068: (0, "wr"),
+           0x0E0: (1, "rd"), 0x0E8: (1, "wr"),
+           0x160: (2, "rd"), 0x168: (2, "wr"),
+           0x1E0: (3, "rd"), 0x1E8: (3, "wr")}
+
+BR_COND = ["o", "no", "b", "nb", "eq", "ne", "be", "nbe",
+           "s", "ns", "pe", "po", "lt.s", "ge.s", "le.s", "gt.s"]
+
+
+COND_SELECT = {(0, 0): "none", (1, 0): "b2", (0, 1): "b6", (1, 1): "b2+b6"}
+
+
+def cond_select(op, slot=None):
+    """Which condition-register pole an ALU opcode's consumers read, from opcode bits 2 and 6.
+
+    One of `none`, `b2`, `b6`, `b2+b6` -- see COND_SELECT above for what each was measured to
+    mean and for the collinearity that stops either bit being credited on its own. Returns None
+    for the LSU, where bit 2 is the store bit and the measurement does not reach.
+    """
+    if slot == "LSU":
+        return None
+    return COND_SELECT[((op >> 2) & 1, (op >> 6) & 1)]
+
+
+def bits(x, i, n):
+    return (x >> i) & ((1 << n) - 1)
+
+
+HEADER_CARRIER = {0: "ALU0", 1: "LSU", 2: "ALU0", 3: "ALU0"}
+
+
+def carries_bundle_header(bundle, op):
+    """True if this op's bits 29-31 are the bundle header, not an operation field."""
+    return HEADER_CARRIER.get(bundle.type) == op.slot
+
+
+def sign_extend(x, n):
+    return x - (1 << n) if x & (1 << (n - 1)) else x
+FIELDS_ALU = (("op", 20, 9, 0), ("rd", 14, 6, 0), ("ra", 8, 6, 0),
+              ("rb", 2, 6, 0), ("imm8", 0, 8, 0), ("width", 0, 2, 0))
+FIELDS_BRU = (("cond", 25, 4, 0), ("b24", 24, 1, 0), ("ind", 23, 1, 0))
+FIELDS_BRU_DIRECT = (("target", 0, 23, 3),)
+FIELDS_BRU_INDIRECT = (("b7_22", 7, 16, 0), ("ra", 1, 6, 0), ("b0", 0, 1, 0))
+
+
+def _read(word, rows):
+    return [(nm, ((word >> lo) & ((1 << n) - 1)) << sc) for nm, lo, n, sc in rows]
+
+
+class Op:
+    """One decoded operation slot."""
+    __slots__ = ("addr", "slot", "word", "type", "op", "rd", "ra", "rb",
+                 "imm8", "imm32", "cond", "ind", "b24", "b7_22", "b0", "target",
+                 "width")
+
+    def __init__(self, addr, slot, word):
+        self.addr, self.slot, self.word = addr, slot, word
+        self.imm32 = self.target = None
+        self.width = None
+        # EVERY FIELD POSITION COMES FROM THE TABLE ABOVE. Decoding and encoding read the one
+        # table, so the two directions cannot drift; the explicit `bits(word, 14, 6)` calls
+        # this replaced were a second copy of those positions. The encoding direction is named
+        # here as a direction and not as a symbol, because a copy of this decoder on its own
+        # may not carry the encoder.
+
+        self.type = (word >> 29) & 7
+        if slot == "BRU":
+            for nm, v in _read(word, FIELDS_BRU):
+                setattr(self, nm, v)
+            self.op = self.rd = self.ra = self.rb = self.imm8 = None
+            if self.ind:
+                for nm, v in _read(word, FIELDS_BRU_INDIRECT):
+                    setattr(self, nm, v)
+            else:
+                self.b7_22 = self.b0 = None
+                for nm, v in _read(word, FIELDS_BRU_DIRECT):
+                    setattr(self, nm, v)
+        else:
+            for nm, v in _read(word, FIELDS_ALU):
+                setattr(self, nm, v)
+            self.cond = self.ind = self.b24 = self.b7_22 = self.b0 = None
+
+    @property
+    def is_nop(self):
+        if self.slot == "LSU":
+            if self.op == LSU_FILLER_OP:
+                return True
+            # The second LSU filler encoding, gated on the operand tuple like the ALU one. See
+            # LSU_FILLER_OP_2 above: its rd=0 reads as a GUEST selector space, so leaving it visible
+            # fabricates accesses rather than merely inflating a count.
+            return (LSU_FILLER_2_FIX and self.op == LSU_FILLER_OP_2
+                    and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+        if self.slot not in ("ALU0", "ALU1"):
+            return False
+        if self.op == ALU_FILLER_OP:
+            return True
+        # The second filler encoding. Gated on the OPERAND TUPLE, because 0x148 also has 214
+        # live-operand sites in 4.4.03 that are real operations -- see ALU_FILLER_OP_2 above.
+        return (ALU_FILLER_2_FIX and self.op == ALU_FILLER_OP_2
+                and self.rd == 0 and self.ra == 0 and self.rb == 0 and self.width == 3)
+
+    def __repr__(self):
+        return "<%s %08x @%06x>" % (self.slot, self.word, self.addr)
+
+
+class Bundle:
+    __slots__ = ("addr", "size", "type", "commit", "ops", "imm32", "commit2")
+
+    def __init__(self, addr, size, btype, commit):
+        self.addr, self.size, self.type, self.commit = addr, size, btype, commit
+        self.ops = []
+        self.imm32 = None
+        self.commit2 = False
+
+    def slot(self, name):
+        for o in self.ops:
+            if o.slot == name:
+                return o
+        return None
+
+
+class Image:
+    """A decoded CMS image.
+
+    Note that addresses here are also FILE OFFSETS -- the extracted image is padded so
+    that offset equals runtime address -- which is why `data_start` merely bounds the
+    decode rather than relocating anything. When `data_start` is unknown the decode runs
+    to end of file, which means data gets decoded as instructions: that inflates
+    instruction and constant counts, so a LOW count measured that way is still a valid
+    upper bound while a high one proves nothing.
+    """
+
+    cache_tag = None
+
+    def __init__(self, path, code_start=None, data_start=None):
+        self.path = path
+        self.data = open(path, "rb").read()
+        self.build = identify_build(self.data)
+        # A DEFAULTED BOUND IS THE IDENTIFIED BUILD'S OWN, and 4.4.03's only where no build is
+        # identified. The module globals used to serve both roles, so `Image(path)` on a 4.5.2
+        # file decoded 0x8e000-0x1823f0 and left 30,736 bytes -- 3,332 bundles -- outside the
+        # decode while naming the build correctly on stderr. The banner said so, which is no
+        # protection for a caller that filters stderr: a pair census read 375 where the same
+        # census over the build's own bounds reads 379. Nothing pinned on 4.4.03 moves, because
+        # BUILD_BOUNDS["4.4.03"] is (CODE_START, DATA_START) by construction.
+        own = BUILD_BOUNDS.get(self.build)
+        self.code_start = (own[0] if own else CODE_START) if code_start is None else code_start
+        self.data_start = (own[1] if own else DATA_START) if data_start is None else data_start
+        self._announce_build(code_start is None, data_start is None, own is not None)
+        self.decoded_past_code = self.data_start > len(self.data)
+        self.bundles = {}          # addr -> Bundle
+        self.order = []            # sorted addrs
+        self._decode()
+        self._index()
+
+    def _announce_build(self, code_defaulted, data_defaulted, identified):
+        """Say which build this is, on stderr, every load -- a wrong-build decode returns
+        plausible output, so silence is the failure mode.
+
+        The two bounds are reported separately. A caller that overrides one and not the other used
+        to print "4.4.03 DEFAULT bounds" over a value it had passed in, which put a false statement
+        about the decode into every evidence file that captured the banner. A defaulted bound now
+        names whose bounds it is: the identified build's, or 4.4.03's where no build is
+        identified."""
+        import sys
+        whose = "this build's" if identified else "the 4.4.03"
+        if code_defaulted and data_defaulted:
+            which = ", %s own bounds" % whose if identified else ", 4.4.03 DEFAULT bounds"
+        elif code_defaulted:
+            which = ", code_start is %s default" % whose
+        elif data_defaulted:
+            which = ", data_start is %s default" % whose
+        else:
+            which = ""
+        msg = "cms-dis: CMS %s image %s (code_start %#x, data_start %#x%s)" % (
+            self.build, os.path.basename(self.path), self.code_start, self.data_start, which)
+        want = BUILD_BOUNDS.get(self.build)
+        if self.build == "unknown":
+            msg += " -- build UNKNOWN (not in KNOWN_BUILDS): name the build in any claim"
+        elif want and (self.code_start, self.data_start) != want:
+            msg += (" -- WARNING: %s's own bounds are code_start %#x, data_start %#x; this decode "
+                    "covers a different region" % (self.build, want[0], want[1]))
+        print(msg, file=sys.stderr)
+
+    # ---------- decode ----------
+    def w(self, a):
+        return struct.unpack_from("<I", self.data, a)[0]
+
+    def _decode(self):
+        self.padding = []
+        a = self.code_start
+        end = min(self.data_start, len(self.data))
+        while a + 8 <= end:
+            w0, w1 = self.w(a), self.w(a + 4)
+            if w0 == 0 and w1 == 0:
+                self.padding.append(a)
+                a += 8
+                continue
+            btype = bits(w1, 29, 2)
+            commit = bits(w1, 31, 1)
+            if btype == 0:
+                if a + 16 > end:
+                    break
+                w2, w3 = self.w(a + 8), self.w(a + 12)
+                b = Bundle(a, 16, 0, commit)
+                b.ops.append(Op(a, "LSU", w3))
+                b.ops.append(Op(a, "ALU1", w2))
+                b.ops.append(Op(a, "ALU0", w1))
+                if commit:
+                    b.ops.append(Op(a, "BRU", w0))
+                else:
+                    b.imm32 = w0
+                b.commit2 = bool(bits(w3, 31, 1))
+                size = 16
+            elif btype == 1:
+                b = Bundle(a, 8, 1, commit)
+                b.ops.append(Op(a, "LSU", w1))
+                b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            elif btype == 2:
+                b = Bundle(a, 8, 2, commit)
+                alu0 = Op(a, "ALU0", w1)
+                b.ops.append(alu0)
+                if (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    b.imm32 = w0
+                    alu0.imm32 = w0
+                else:
+                    b.ops.append(Op(a, "ALU1", w0))
+                size = 8
+            else:
+                b = Bundle(a, 8, 3, commit)
+                b.ops.append(Op(a, "ALU0", w1))
+                b.ops.append(Op(a, "BRU", w0))
+                size = 8
+            # For the 128-bit form the ALU0 slot's imm32 is the low word.
+            if btype == 0 and b.imm32 is not None:
+                alu0 = b.slot("ALU0")
+                if alu0 and (alu0.op & IMM32_MASK) == IMM32_VALUE:
+                    alu0.imm32 = b.imm32
+            self.bundles[a] = b
+            self.order.append(a)
+            a += size
+
+    # ---------- indexes ----------
+    def _index(self):
+        self.xrefs = defaultdict(list)      # target addr -> [source addr]
+        self.const_refs = defaultdict(list)  # imm32 value -> [addr]
+        self.branches = []                  # (addr, Op)
+        self.calls = defaultdict(list)      # target -> [source]  (branch-with-link)
+        for a in self.order:
+            b = self.bundles[a]
+            if b.imm32 is not None:
+                self.const_refs[b.imm32].append(a)
+            for o in b.ops:
+                if o.slot == "BRU":
+                    self.branches.append((a, o))
+                    if o.target is not None:
+                        self.xrefs[o.target].append(a)
+                        if o.type == 4 and (o.cond & 1):
+                            self.calls[o.target].append(a)
+
+    # ---------- basic blocks ----------
+    def basic_blocks(self):
+        """Leaders: branch targets, and bundles following a branch."""
+        leaders = set([self.code_start])
+        for t in self.xrefs:
+            if t in self.bundles:
+                leaders.add(t)
+        for i, a in enumerate(self.order):
+            b = self.bundles[a]
+            if any(o.slot == "BRU" for o in b.ops) and i + 1 < len(self.order):
+                leaders.add(self.order[i + 1])
+        blocks = []
+        cur = None
+        for a in self.order:
+            if a in leaders:
+                if cur:
+                    blocks.append(cur)
+                cur = [a, a]
+            elif cur:
+                cur[1] = a
+        if cur:
+            blocks.append(cur)
+        return blocks
+
+    # ---------- formatting ----------
+    def fmt_op(self, o, syms=None):
+        if o.slot == "BRU":
+            if o.type == 4:
+                # Bit 0 is the link bit and no bit above it gates this type, so the name states
+                # that bit and `.cN` states a field the name does not determine.
+                nm = "call" if (o.cond & 1) else "br"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+            elif o.type == 5:
+                nm = "br." + BR_COND[o.cond]
+            elif o.type in (1, 3) and not o.ind:
+                return "ret." + BR_COND[o.cond] + (".b24" if o.b24 else "")
+            elif o.type == 0:
+                nm = "call.lr" if (o.cond & 1) else "ret"
+                if o.cond > 1:
+                    nm += ".c%d" % o.cond
+                return nm + (".b24" if o.b24 else "")
+            elif o.type in (6, 7):
+                nm = "br.%d.%s" % (o.type, BR_COND[o.cond])
+            else:
+                nm = "br.%d" % o.type
+            if o.b24:
+                nm += ".b24"
+            if o.ind:
+                if o.b7_22 == 0:
+                    reg = "%%lr%d" % (o.ra - 58) if 58 <= o.ra <= 63 else REGNAMES[o.ra]
+                    s = "%-10s %s" % ("ret" if nm == "br" else nm, reg)
+                else:
+                    _fb = form_b_target(o, self._modules()) if self._modules() else None
+                    if _fb is not None and _fb[1] is not None:
+                        _t = "0x%06x" % _fb[1]
+                        if syms and _fb[1] in syms:
+                            _t = "%s (0x%06x)" % (syms[_fb[1]], _fb[1])
+                        s = "%-10s %s   ; module %d, relative" % (nm + ".m", _t, _fb[0])
+                    else:
+                        s = "%-10s module=%d,slot=%d" % (
+                            nm + ".m", bits(o.word, 0, 23) >> 10, bits(o.word, 0, 23) & 0x3ff)
+                if o.b0:
+                    s += ",b0"
+                return s
+            tgt = "0x%06x" % o.target
+            if syms and o.target in syms:
+                tgt = "%s (0x%06x)" % (syms[o.target], o.target)
+            return "%-10s %s" % (nm, tgt)
+        if o.is_nop:
+            return "nop" + (".lsu" if o.slot == "LSU" else "")
+        name = opname(o.op, o.slot)
+        if (o.op & ~0x3) == 0x008 and o.slot in ("ALU0", "ALU1"):
+            return "%-10s %s,%s,%s,+%d" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                           REGNAMES[o.rb], 4 * (o.op & 3) + o.width)
+        _alt = OPNAMES_ALT.get((o.op, o.slot))
+        if _alt is not None and o.imm32 is None and getattr(o, _alt[0], None) == _alt[1]:
+            return "%-10s %s,%s,%s" % (_alt[2] + WIDTH_SUFFIX[o.width], REGNAMES[o.rd],
+                                       REGNAMES[o.ra], REGNAMES[o.rb])
+        if o.op in SR_BANK and o.imm32 is None and not (o.op in (0x1E0, 0x1E8) and o.type != 2):
+            bank, d = SR_BANK[o.op]
+            sfx = "" if bank == 0 else str(bank)
+            if d == "rd":
+                return "%-10s %s,sr%d" % ("rdsr" + sfx, REGNAMES[o.rd], o.ra)
+            if o.rd:
+                return "%-10s sr%d,%s,rd=%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb],
+                                                REGNAMES[o.rd])
+            return "%-10s sr%d,%s" % ("wrsr" + sfx, o.ra, REGNAMES[o.rb])
+        if o.imm32 is not None:
+            return "%-10s %s,%s,0x%08x" % (name, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], o.imm32)
+        w = WIDTH_SUFFIX[o.width]
+        if o.slot == "LSU":
+            q = ""                      # the selector note is in the legend, not on the operand
+            if (o.op & 3) == 3:
+                imm = (o.rb << 2) | o.width
+                if o.op & 4:
+                    return "%-10s [sel%d:%d],%s%s" % (name, o.rd, imm,
+                                                      REGNAMES[o.ra], q)
+                return "%-10s %s,[sel%d:%d]%s" % (name, REGNAMES[o.rd], o.ra, imm, q)
+            if o.op & 4:
+                return "%-10s [%s],%s  ; sel=%d%s" % (name + w, REGNAMES[o.rb],
+                                                      REGNAMES[o.ra], o.rd, q)
+            return "%-10s %s,[%s]  ; sel=%d%s" % (name + w, REGNAMES[o.rd],
+                                                  REGNAMES[o.rb], o.ra, q)
+        if is_imm_form(o.op):
+            if (o.op & IMM32_MASK) == IMM32_VALUE:
+                if (o.slot == 'ALU1' and 0x180 <= o.op < 0x200 and o.type == 0
+                        and o.op not in ALU1_SEL_NON_MEMBER):
+                    return "%-10s %s,%s,%d" % (
+                        select_mnemonic(o.op, o.slot), REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+                return "%-10s %s,%s,<imm32 unavailable in %s>" % (
+                    name, REGNAMES[o.rd], REGNAMES[o.ra], o.slot)
+            if o.op in IMM8_ZERO_EXTEND:
+                return "%-10s %s,%s,0x%02x" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                               o.imm8)
+            # A TRAILING `?` ON THE IMMEDIATE where the extension is not established. The value
+            # printed is `sign_extend(imm8, 8)` -- a DEFAULT, not a finding -- and it is established
+            # for four opcodes of the 49 that reach here -- 0x0cb zero-extends, and 0x103,
+            # 0x123 and 0x13b sign-extend, which is IMM8_EXTENSION_ESTABLISHED and not a
+            # count to re-type here. Anywhere the byte has bit 7 set the
+            # printed decimal is the sign reading and the zero reading differs by 256, so the mark
+            # is the difference between a number and a number with a rival. Same convention as the
+            # model-derived selector's `?`, which the legend already explains.
+            return "%-10s %s,%s,%d%s" % (name, REGNAMES[o.rd], REGNAMES[o.ra],
+                                         sign_extend(o.imm8, 8),
+                                         "")                        # the extension note is in the legend
+        if (o.slot == 'ALU1' and o.op is not None and 0x180 <= o.op < 0x200
+                and (o.op & 3) == 0
+                and o.op not in ALU1_SEL_NON_MEMBER):
+            if o.type == 0:
+                return "%-10s %s,%s,%s" % (select_mnemonic(o.op, o.slot) + w, REGNAMES[o.rd],
+                                           REGNAMES[o.ra], REGNAMES[o.rb])
+            name = format(o.op, "09b")
+        if (o.op & 3) in (1, 2):
+            return "%-10s %s,%s,{lo8=0x%02x}" % (name, REGNAMES[o.rd], REGNAMES[o.ra], o.imm8)
+        return "%-10s %s,%s,%s" % (name + w, REGNAMES[o.rd], REGNAMES[o.ra],
+                                   REGNAMES[o.rb])
+
+    def listing(self, lo, hi, syms=None, words=None):
+        """Render the operations in [lo, hi), one per line.
+
+        `words` defaults to `LISTING_WORDS` and drops the raw 32-bit word column when false, which
+        is the form the published chapters paste. The address column stays either way: it is the
+        key every line is looked up by.
+        """
+        wd = LISTING_WORDS if words is None else words
+        out = []
+        for a in self.order:
+            if a < lo:
+                continue
+            if a >= hi:
+                break
+            b = self.bundles[a]
+            if syms and a in syms:
+                out.append("\n%s:" % syms[a])
+            elif a in self.xrefs:
+                xr = self.xrefs[a]
+                out.append("\n  loc_%06x:   ; xrefs: %s%s" % (
+                    a, " ".join("%06x" % s for s in xr[:6]),
+                    (" (+%d more; %d total)" % (len(xr) - 6, len(xr))) if len(xr) > 6 else ""))
+            for o in b.ops:
+                if o.is_nop:
+                    continue
+                txt = self.fmt_op(o, syms)
+                out.append("%06x  %-5s %08x  %s" % (a, o.slot, o.word, txt) if wd
+                           else "%06x  %-5s %s" % (a, o.slot, txt))
+            if b.imm32 is not None and not any(o.imm32 for o in b.ops):
+                out.append("%06x  imm            0x%08x" % (a, b.imm32) if wd
+                           else "%06x  imm  0x%08x" % (a, b.imm32))
+        return "\n".join(out)
+
+    def _modules(self):
+        """The module table for THIS build, or None where none is known.
+
+        Cached: `fmt_op` is called once per rendered site and the table is a file read.
+        `MODULE_TABLE` is 4.4.03's address and `module_table` refuses to default for any
+        other build, so a 4.5.2 listing falls back to the corrected raw fields rather
+        than resolving against another build's module positions.
+        """
+        if not hasattr(self, "_mod_cache"):
+            try:
+                self._mod_cache = module_table(self) or None
+            except Exception:                      # noqa: BLE001 -- no table is a valid answer
+                self._mod_cache = None
+        return self._mod_cache
+
+    # ---------- data helpers ----------
+    def cstr(self, a, maxlen=200):
+        if not (0 <= a < len(self.data)):
+            return None
+        e = self.data.find(b"\0", a)
+        if e < 0 or e - a > maxlen:
+            return None
+        s = self.data[a:e]
+        try:
+            s = s.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        # debug strings routinely end in \n, and some embed \t
+        return s if s and all(32 <= ord(c) < 127 or c in "\n\t\r" for c in s) else None
+
+    def find_u32(self, value):
+        pat = struct.pack("<I", value)
+        return [m.start() for m in re.finditer(re.escape(pat), self.data)]
+
+
+# Mnemonics, embedded. The opcode space is slot-dependent -- 0x050 is `ld` in the LSU
+# and an address computation in ALU1 -- so a name is only valid for the slot it was
+# established in. OPNAMES is the slot-independent fallback, and it carries an opcode
+# only where every slot that uses it agrees: a name leaked into a slot it was never
+# established for asserts semantics nothing here supports.
+OPNAMES_SLOT = {
+    (0x008, 'ALU0'): 'addk', (0x008, 'ALU1'): 'addk', (0x008, 'LSU'): 'probe_x86',
+    (0x009, 'ALU0'): 'addk', (0x009, 'ALU1'): 'addk', (0x00a, 'ALU0'): 'addk',
+    (0x00a, 'ALU1'): 'addk', (0x00b, 'ALU0'): 'addk', (0x00b, 'ALU1'): 'addk',
+    (0x010, 'LSU'): 'xlate_x86', (0x018, 'LSU'): 'probe_x86_2', (0x021, 'ALU0'): 'cmpacc_f1',
+    (0x021, 'ALU1'): 'cmpacc_f1', (0x023, 'ALU0'): 'cmpacci', (0x023, 'ALU1'): 'cmpacci',
+    (0x03b, 'LSU'): 'nop.lsu', (0x040, 'LSU'): 'ld_2', (0x043, 'LSU'): 'ldi_2',
+    (0x044, 'LSU'): 'st', (0x047, 'LSU'): 'sti', (0x048, 'ALU1'): 'scaled_index2',
+    (0x050, 'ALU1'): 'scaled_index', (0x050, 'LSU'): 'ld', (0x053, 'ALU1'): 'scaled_indexi',
+    (0x053, 'LSU'): 'ldi', (0x054, 'LSU'): 'st_2', (0x058, 'ALU1'): 'scaled_index8',
+    (0x058, 'LSU'): 'ld_hi', (0x060, 'ALU0'): 'rdsr', (0x060, 'ALU1'): 'rdsr',
+    (0x068, 'ALU1'): 'wrsr', (0x06b, 'ALU1'): 'wrsri', (0x080, 'LSU'): 'ldf64',
+    (0x088, 'ALU1'): 'sar', (0x089, 'ALU1'): 'sar_f1', (0x08a, 'ALU1'): 'sar_f2',
+    (0x08b, 'ALU1'): 'sari', (0x08b, 'LSU'): 'ldi_3', (0x08c, 'ALU1'): 'sar.c',
+    (0x08f, 'LSU'): 'sti_2', (0x090, 'ALU1'): 'shl', (0x090, 'LSU'): 'ldf',
+    (0x091, 'ALU1'): 'shl_f1', (0x092, 'ALU1'): 'shl_f2', (0x093, 'ALU1'): 'shli',
+    (0x094, 'ALU1'): 'shl.c', (0x094, 'LSU'): 'stf', (0x095, 'ALU1'): 'shl_f1.c',
+    (0x096, 'ALU1'): 'shl_f2.c', (0x097, 'ALU1'): 'shli.c', (0x098, 'ALU1'): 'shr',
+    (0x098, 'LSU'): 'ldf_2', (0x099, 'ALU1'): 'shr_f1', (0x09a, 'ALU1'): 'shr_f2',
+    (0x09b, 'ALU1'): 'shri', (0x09c, 'ALU1'): 'shr.c', (0x09c, 'LSU'): 'stf_2',
+    (0x09f, 'ALU1'): 'shri.c', (0x0a0, 'ALU1'): 'rol', (0x0a1, 'ALU1'): 'rol_f1',
+    (0x0a3, 'ALU1'): 'roli', (0x0a4, 'ALU1'): 'rol.c', (0x0a9, 'ALU1'): 'ror_f1',
+    (0x0aa, 'ALU1'): 'ror_f2', (0x0ab, 'ALU1'): 'rori', (0x0ac, 'ALU1'): 'ror.c',
+    (0x0b0, 'ALU1'): 'rcl', (0x0b4, 'ALU1'): 'rcl.c', (0x0b8, 'ALU1'): 'rcr',
+    (0x0bc, 'ALU1'): 'rcr.c', (0x0c6, 'ALU0'): 'inc16.c', (0x0c6, 'ALU1'): 'inc16.c',
+    (0x0c7, 'ALU0'): 'inc32.c', (0x0c7, 'ALU1'): 'inc32.c', (0x0c8, 'ALU0'): 'zxtb',
+    (0x0d1, 'ALU0'): 'shl1s_f1', (0x0d2, 'ALU0'): 'shl1s_f2', (0x0d3, 'ALU0'): 'shl1s',
+    (0x0d5, 'ALU0'): 'shl1s_f1.c', (0x0d6, 'ALU0'): 'shl1s_f2.c', (0x0d7, 'ALU0'): 'shl1s.c',
+    (0x0e0, 'ALU1'): 'rdsr1', (0x0f6, 'ALU0'): 'dec16.c', (0x0f7, 'ALU0'): 'dec32.c',
+    (0x100, 'ALU0'): 'add', (0x100, 'ALU1'): 'add', (0x101, 'ALU0'): 'add',
+    (0x101, 'ALU1'): 'add', (0x102, 'ALU0'): 'add', (0x102, 'ALU1'): 'add',
+    (0x103, 'ALU0'): 'addi', (0x103, 'ALU1'): 'addi', (0x104, 'ALU0'): 'add.c',
+    (0x104, 'ALU1'): 'add.c', (0x105, 'ALU0'): 'add.c', (0x106, 'ALU1'): 'add.c',
+    (0x107, 'ALU0'): 'addi.c', (0x107, 'ALU1'): 'addi.c', (0x10c, 'ALU0'): 'adc.c',
+    (0x10c, 'ALU1'): 'adc.c', (0x110, 'ALU1'): 'andn', (0x118, 'ALU0'): 'xor',
+    (0x118, 'ALU1'): 'xor', (0x119, 'ALU0'): 'xor_f1', (0x119, 'ALU1'): 'xor_f1',
+    (0x11a, 'ALU1'): 'xor_f2', (0x11b, 'ALU0'): 'xori', (0x11b, 'ALU1'): 'xori',
+    (0x11c, 'ALU0'): 'xor.c', (0x11c, 'ALU1'): 'xor.c', (0x120, 'ALU0'): 'and',
+    (0x120, 'ALU1'): 'and', (0x121, 'ALU0'): 'and_f1', (0x121, 'ALU1'): 'and_f1',
+    (0x122, 'ALU0'): 'and_f2', (0x122, 'ALU1'): 'and_f2', (0x123, 'ALU0'): 'andi',
+    (0x123, 'ALU1'): 'andi', (0x124, 'ALU0'): 'and.c', (0x124, 'ALU1'): 'and.c',
+    (0x125, 'ALU0'): 'and_f1.c', (0x125, 'ALU1'): 'and_f1.c', (0x127, 'ALU0'): 'andi.c',
+    (0x127, 'ALU1'): 'andi.c', (0x128, 'ALU0'): 'sbb', (0x128, 'ALU1'): 'sbb',
+    (0x12c, 'ALU0'): 'sbb.c', (0x12c, 'ALU1'): 'sbb.c', (0x130, 'ALU0'): 'sub_2',
+    (0x130, 'ALU1'): 'sub_2', (0x133, 'ALU0'): 'subi_2', (0x133, 'ALU1'): 'subi_2',
+    (0x134, 'ALU0'): 'sub_2.c', (0x134, 'ALU1'): 'sub_2.c', (0x135, 'ALU0'): 'sub_f1.c',
+    (0x135, 'ALU1'): 'sub_f1.c', (0x136, 'ALU0'): 'sub_f2.c', (0x136, 'ALU1'): 'sub_f2.c',
+    (0x137, 'ALU0'): 'subi_2.c', (0x137, 'ALU1'): 'subi_2.c', (0x138, 'ALU0'): 'or',
+    (0x138, 'ALU1'): 'or', (0x139, 'ALU0'): 'or_f1', (0x139, 'ALU1'): 'or_f1',
+    (0x13a, 'ALU0'): 'or_f2', (0x13a, 'ALU1'): 'or_f2', (0x13b, 'ALU0'): 'ori',
+    (0x13b, 'ALU1'): 'ori', (0x13c, 'ALU0'): 'or.c', (0x13c, 'ALU1'): 'or.c',
+    (0x13f, 'ALU0'): 'ori.c', (0x13f, 'ALU1'): 'ori.c', (0x148, 'ALU0'): 'nop.2',
+    (0x148, 'ALU1'): 'nop.2', (0x14b, 'ALU0'): 'nop', (0x14b, 'ALU1'): 'nop',
+    (0x160, 'ALU0'): 'rdsr2', (0x160, 'ALU1'): 'rdsr2', (0x163, 'ALU0'): 'andi_2.c',
+    (0x163, 'ALU1'): 'andi_2.c', (0x170, 'ALU0'): 'sub', (0x170, 'ALU1'): 'sub',
+    (0x171, 'ALU0'): 'sub_f1', (0x171, 'ALU1'): 'sub_f1', (0x172, 'ALU0'): 'sub_f2',
+    (0x172, 'ALU1'): 'sub_f2', (0x173, 'ALU0'): 'subi', (0x173, 'ALU1'): 'subi',
+    (0x174, 'ALU1'): 'sub_b26.c', (0x183, 'ALU0'): 'addil', (0x19b, 'ALU0'): 'xoril',
+    (0x1a0, 'ALU1'): 'sel_2.c2', (0x1a3, 'ALU0'): 'andil', (0x1a3, 'ALU1'): 'sel_2.c2',
+    (0x1a7, 'ALU0'): 'andil.c', (0x1a8, 'ALU1'): 'sel.c2', (0x1ab, 'ALU1'): 'sel.c2',
+    (0x1b0, 'ALU1'): 'sel_2.c3', (0x1b3, 'ALU0'): 'subil_2', (0x1b3, 'ALU1'): 'sel_2.c3',
+    (0x1b7, 'ALU0'): 'subil_2.c', (0x1bb, 'ALU0'): 'oril', (0x1e0, 'ALU1'): 'rdsr3',
+    (0x1e3, 'ALU0'): 'andil_2.c', (0x1f3, 'ALU0'): 'subil',
+}
+
+OPNAMES = {
+    0x009: 'addk', 0x00a: 'addk', 0x00b: 'addk', 0x023: 'cmpacci', 0x047: 'sti',
+    0x048: 'scaled_index2', 0x068: 'wrsr', 0x08f: 'sti_2', 0x092: 'shl_f2', 0x095: 'shl_f1.c',
+    0x096: 'shl_f2.c', 0x097: 'shli.c', 0x099: 'shr_f1', 0x09b: 'shri', 0x0a1: 'rol_f1',
+    0x0a3: 'roli', 0x0a4: 'rol.c', 0x0a9: 'ror_f1', 0x0aa: 'ror_f2', 0x0ab: 'rori',
+    0x0ac: 'ror.c', 0x0c6: 'inc16.c', 0x0c7: 'inc32.c', 0x0d1: 'shl1s_f1', 0x0d2: 'shl1s_f2',
+    0x0d3: 'shl1s', 0x0d5: 'shl1s_f1.c', 0x0d6: 'shl1s_f2.c', 0x0d7: 'shl1s.c', 0x0f6: 'dec16.c',
+    0x0f7: 'dec32.c', 0x100: 'add', 0x101: 'add', 0x102: 'add', 0x103: 'addi', 0x104: 'add.c',
+    0x105: 'add.c', 0x106: 'add.c', 0x107: 'addi.c', 0x10c: 'adc.c', 0x118: 'xor',
+    0x119: 'xor_f1', 0x11a: 'xor_f2', 0x11b: 'xori', 0x11c: 'xor.c', 0x120: 'and',
+    0x121: 'and_f1', 0x122: 'and_f2', 0x123: 'andi', 0x124: 'and.c', 0x125: 'and_f1.c',
+    0x127: 'andi.c', 0x128: 'sbb', 0x12c: 'sbb.c', 0x130: 'sub_2', 0x133: 'subi_2',
+    0x134: 'sub_2.c', 0x135: 'sub_f1.c', 0x136: 'sub_f2.c', 0x137: 'subi_2.c', 0x138: 'or',
+    0x139: 'or_f1', 0x13a: 'or_f2', 0x13b: 'ori', 0x13c: 'or.c', 0x13f: 'ori.c', 0x148: 'nop.2',
+    0x14b: 'nop', 0x160: 'rdsr2', 0x163: 'andi_2.c', 0x170: 'sub', 0x171: 'sub_f1',
+    0x172: 'sub_f2', 0x173: 'subi', 0x174: 'sub_b26.c', 0x183: 'addil', 0x1a0: 'sel_2.c2',
+    0x1a7: 'andil.c', 0x1a8: 'sel.c2', 0x1ab: 'sel.c2', 0x1b0: 'sel_2.c3', 0x1b7: 'subil_2.c',
+    0x1e0: 'rdsr3',
+}
+
+# A second name for a pair whose sites are two operations, selected by a field
+# rather than by the opcode: {(opcode, slot): (field, value, name)}.
+OPNAMES_ALT = {
+    (0x068, 'ALU1'): ('type', 0, 'divstep'),
+}
+
+LISTING_WORDS = True
+
+
+def opname(op, slot=None):
+    """Mnemonic for an opcode in a slot, or its 9-bit binary spelling."""
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op) or format(op, "09b")
+
+
+def named(op, slot=None):
+    """The established mnemonic, or None when this project has not named the opcode.
+
+        nm = named(o.op, o.slot)
+        if nm is None:
+            ...            # unnamed: this predicate cannot answer. Decide, do not fall through.
+        elif nm.startswith("add"):
+            ...
+    """
+    if slot is not None and (op, slot) in OPNAMES_SLOT:
+        return OPNAMES_SLOT[(op, slot)]
+    return OPNAMES.get(op)
+
+
+IMM8_ZERO_EXTEND = frozenset([0x0CB])
+
+IMM8_SIGN_EXTEND = frozenset([0x103, 0x13B, 0x123])
+IMM8_EXTENSION_ESTABLISHED = IMM8_ZERO_EXTEND | IMM8_SIGN_EXTEND
+
+
+def select_class(o):
+    """(class, the mapped condition, what the mapping rests on) for a select, else None.
+
+    The gate is the one `fmt_op` uses, read from the same constants rather than
+    re-typed: ALU1, the family encoding range, `Op.type` 0, and not a known
+    non-member. The condition comes from BR_COND by the published mapping, so a
+    change to that table moves this too and the two cannot drift apart.
+    """
+    if (o.slot != "ALU1" or o.op is None or not (0x180 <= o.op < 0x200)
+            or o.type != 0 or (o.op & 3) not in (0, 3)
+            or o.op in ALU1_SEL_NON_MEMBER):
+        return None
+    k = (o.op >> 4) & 7
+    return k, BR_COND[2 * k], SELECT_CLASS_BASIS
+
+
+# THE CITATION CAME OFF THIS STRING, not the content. It pointed at material this release does not
+# carry, and the string became reachable from the published disassembler when --json landed, so the
+# pointers shipped where no comment stage could reach them -- the comment dropper reads COMMENTS and
+# this is a string literal. That is the transferable part: a citation inside a string survives every
+# stage that cleans prose. What the tags pointed at is the same derivation the sentence already
+# states, so naming the anchors and the two pairs it cannot separate carries the whole claim.
+SELECT_CLASS_BASIS = (
+    "class K = BR_COND[2K], a DERIVATION and not a measurement -- the anchors pin the polarity "
+    "`cond ? ra : rb` for classes 1, 2, 3, 6 and 7, and they cannot separate c1 from `be` and "
+    "`lt.s` from each other, nor c7 from the same two")
+
+
+def select_mnemonic(op, slot):
+    """The mnemonic the select family's two render branches print for `op` in `slot`.
+
+    ONE COPY OF THE CHOICE, read by both branches of `fmt_op` and by the clause over
+    them. The fallback is the raw 3-bit class, `sel.cK`; where the database holds a
+    name for the pair, that name prints instead. `0x1a0` is the one pair that has one
+    today, and before this function existed its 715 register-form sites printed
+    `sel.c2` -- identical to `0x1a8`, the opcode one bit away whose separateness is
+    the entire content of the name.
+
+    THE SPECIAL-REGISTER PAIRS ARE EXCLUDED FROM THE NAME, not from the family.
+    `0x1e0` and `0x1e8` reach these branches only at the `Op.type` values where the
+    type field says they are NOT the special-register move their record names, so
+    `rdsr3` describes a different operation from the site in hand and only the class
+    spelling may print. Taking the record's name here would have relabeled 28 sites
+    `rdsr3` with no evidence reaching any of them.
+    """
+    cls = "sel.c%d" % ((op >> 4) & 7)
+    if op in SR_BANK:
+        return cls
+    return named(op, slot) or cls
+
+
+MODULE_TABLE = 0x18A800
+
+
+def module_table(img, addr=None):
+    """[(start, end)] for the separately-based code modules, read from the table at `addr`.
+
+    `addr` defaults to MODULE_TABLE only for a 4.4.03 image; any other build must pass its own
+    table address, because 4.4.03's module positions read on another build are another build's
+    code (a 4.4.03 module address was once cited as a 4.5.2 writer site).
+
+    Still PASS it rather than expecting a default: 4.4.03's positions read on another build are
+    another build's code, and only the address is established.
+
+    Rows are u32 pairs at stride 8. Reading stops at the first row that does not continue the
+    chain -- each module's `start` equals the previous row's `end` -- so a wrong `addr` yields
+    fewer than two rows and RAISES rather than returning a plausible table. On 4.4.03 the
+    chain is five rows, 0x17deb0-0x1811a0, the one 13,040-byte window of the code segment that
+    holds no direct branch target.
+
+    An `addr` INSIDE the table would read a valid-looking suffix of it, so it also raises when
+    the row before `addr` chains into the first row read -- `addr` must be the table's head.
+    """
+    if addr is None:
+        if getattr(img, "build", "4.4.03") != "4.4.03":   # an Image subclass/stub without .build keeps the old default
+            raise ValueError("module_table: MODULE_TABLE (0x%x) is 4.4.03's; this image is CMS %s -- pass its "
+                             "table address"
+                             % (MODULE_TABLE, img.build))
+        addr = MODULE_TABLE
+    head = addr
+    rows = []
+    while addr + 8 <= len(img.data):
+        s = int.from_bytes(img.data[addr:addr + 4], "little")
+        e = int.from_bytes(img.data[addr + 4:addr + 8], "little")
+        if not (CODE_START <= s < e <= DATA_START) or (rows and s != rows[-1][1]):
+            break
+        rows.append((s, e))
+        addr += 8
+    if len(rows) < 2:
+        raise ValueError("no chained module table at 0x%x (%d rows) -- wrong build or address. "
+                         "A build need not HAVE one: 4.5.2 is packed and its modules are its "
+                         "unpacker's records: a list of (start, end) pairs rather than a "
+                         "table in the image. Pass that list as `table=`"
+                         % (head, len(rows)))
+    if head >= 8:
+        ps = int.from_bytes(img.data[head - 8:head - 4], "little")
+        pe = int.from_bytes(img.data[head - 4:head], "little")
+        if CODE_START <= ps < pe == rows[0][0]:
+            raise ValueError("0x%x is inside a module table, not its head (row before it chains)"
+                             % head)
+    return rows
+
+
+def form_b_target(o, table):
+    """(module, target) for a module-relative branch, or None if `o` is not one."""
+    if o.slot != "BRU" or not o.ind or not o.b7_22:
+        return None
+    off = bits(o.word, 0, 23)
+    k = off >> 10
+    if k >= len(table):
+        raise ValueError("form-B branch at 0x%x names module %d of %d" % (o.addr, k, len(table)))
+    return k, table[k][0] + (off & 0x3FF) * 8
+
+
+def img_key(img):
+    """A stable cache/attribution key for an Image. NEVER use `id(img)` for this."""
+    return (img.path, img.code_start, img.data_start, img.cache_tag)
+
+
+import argparse
+from bisect import bisect_right
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+MIN_RUN = 4
+# Reference-first scanning: how far past a referenced base to look, and how many
+# consecutive non-pointer words end a table. Both are deliberately generous --
+# over-long extents add spurious edges, which over-approximates reachability, and
+# that is the safe direction for a negative result.
+REF_WINDOW = 256
+REF_GAP = 8
+
+
+def is_region_table(tgts):
+    """Is every word of this candidate table 4 KiB-aligned -- MEMORY REGIONS, not code pointers?
+
+    The base at 0x18255c holds the emulated northbridge's first-megabyte region table: sixteen
+    8-byte (start, end) pairs of x86 PHYSICAL addresses -- twelve 16 KiB legacy regions from
+    0xc0000, the 0xf0000-0x100000 BIOS segment, two 0xffffffff holes and a 128 KiB window at
+    0x80000 -- bounded by the C string `bignum_one` at +0x80 and indexed at stride 8 by 0x0a7c70.
+
+    THE WALK READ IT AS 26 ENTRIES AND NOTHING BOUNDED THAT COUNT. It is the length, in 4-byte
+    words, of the maximal prefix of the table whose words are bundle starts, stopping at the first
+    0xffffffff -- 104 of the object's 128 bytes, 13 of its 16 records, read at the walk's own
+    stride of 4. The walk stops BEFORE the string, not past it, and nothing adjacent is folded in;
+    the count is that prefix's extent under the acceptance test, not an entry count of anything.
+
+    The acceptance test is what admitted the data, and the module docstring now carries its real
+    false-positive rate. The alignment of the VALUES is what separates the two objects: a
+    first-megabyte region boundary is page-aligned by construction, while a code pointer is 8-byte
+    aligned and only 245 of this image's 101,723 bundle starts are also 4 KiB-aligned -- 0.241%,
+    and 252 of 105,043 on 4.5.2, 0.240%. So a run of four or more words that are ALL page-aligned
+    is a region table, at a per-word null of about 1 in 415.
+
+    Measured over the full output of both builds, this rejects exactly one table in each and
+    nothing else: 0x18255c on 4.4.0#3 and 0x189d54 on 4.5.2, which are the same object, at 26
+    words run-first and 27 reference-first. Every other table in both builds carries at least one
+    entry that is not page-aligned. `find_keyed_tables` needs no such test and does not get one:
+    the region table's keys are themselves bundle starts, so its `key in img.bundles` break
+    rejects the base structurally at both phases.
+    """
+    return len(tgts) > 0 and all(t % 0x1000 == 0 for t in tgts)
+
+
+def find_tables_byref(img):
+    """[(base, targets)] for tables found OUTWARD FROM A REFERENCED CONSTANT.
+
+    The give-away was `addil %r38,%zero,0x00185170` at 0x10d8b8: 0x185170 is a
+    referenced constant sitting 0x100 before the run-first detector's base.
+
+    The two methods are complementary, not one superseding the other -- this finds
+    only 11 of the 72 tables the run-first method leaves unattributed -- so callers
+    should use both.
+    """
+    d = img.data
+    n = len(d) // 4
+    words = struct.unpack_from("<%dI" % n, d, 0)
+    out = []
+    for val in img.const_refs:
+        if not (DATA_START <= val < len(d)) or val % 4:
+            continue
+        i = val // 4
+        if sum(1 for w in words[i:i + REF_WINDOW] if w in img.bundles) < MIN_RUN:
+            continue
+        tgts, gap = [], 0
+        for k in range(i, min(n, i + REF_WINDOW)):
+            w = words[k]
+            if w in img.bundles:
+                tgts.append(w)
+                gap = 0
+            else:
+                gap += 1
+                if gap > REF_GAP:
+                    break
+        if len(tgts) >= MIN_RUN and not is_region_table(tgts):
+            out.append((val, tgts))
+    return out
+
+
+def find_keyed_tables(img):
+    """[(base, targets)] for {key, pointer} PAIR tables -- stride 8, pointer at +4.
+
+    A keyed pair table settles it structurally: a switch jump table is indexed by
+    the switch value and holds bare pointers, so it has no room for keys. If every
+    other word is a non-pointer and the words between are code addresses, the
+    pointers are being *selected by key*, which means they are function pointers.
+    So their targets are entries regardless of whether they contain a `ret`.
+
+    Detects both phases, since the code may reference either the base or the
+    pointer field -- 0x189d70 and 0x189d74 are both referenced constants here.
+    """
+    d = img.data
+    n = len(d) // 4
+    words = struct.unpack_from("<%dI" % n, d, 0)
+    out = []
+    for val in img.const_refs:
+        if not (DATA_START <= val < len(d)) or val % 4:
+            continue
+        i = val // 4
+        for phase in (0, 1):                 # pointer at +4 (phase 1) or +0
+            tgts, k = [], i + phase
+            while k + 1 < n and k < i + REF_WINDOW:
+                key, ptr = words[k - phase] if phase else words[k + 1], words[k]
+                if ptr not in img.bundles or key in img.bundles:
+                    break
+                if not (CODE_START <= ptr < DATA_START):
+                    break
+                tgts.append(ptr)
+                k += 2
+            if len(tgts) >= MIN_RUN and _key_is_a_key(words, i, phase, len(tgts), tgts):
+                out.append((val, tgts))
+                break
+    return out
+
+
+def _key_is_a_key(words, i, phase, ntgt, tgts):
+    """Does the non-pointer word actually look like a KEY, rather than merely not be a pointer?
+
+    The criterion is derived from what a key IS rather than tuned: a key SELECTS among the targets, so it
+    must take about as many distinct values as there are distinct targets. Measured on the three tables
+    this detector finds:
+    """
+    keys = [words[(i + phase) - phase + 2 * j] if phase else words[i + 1 + 2 * j]
+            for j in range(ntgt)]
+    return len(set(keys)) * 2 >= len(set(tgts))
+
+
+def find_tables(img):
+    """[(base, targets)] for every run of >=MIN_RUN consecutive bundle addresses.
+
+    Runs that `is_region_table` rejects are dropped: on this corpus that is the first-megabyte
+    region table alone, 0x18255c on 4.4.0#3 and 0x189d54 on 4.5.2.
+    """
+    d = img.data
+    n = len(d) // 4
+    words = struct.unpack_from("<%dI" % n, d, 0)
+    out = []
+    i = 0
+    while i < n:
+        if words[i] in img.bundles:
+            j = i
+            while j < n and words[j] in img.bundles:
+                j += 1
+            run = list(words[i:j])
+            if j - i >= MIN_RUN and i * 4 >= DATA_START and not is_region_table(run):
+                out.append((i * 4, run))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+import argparse
+from bisect import bisect_right
+from collections import Counter, defaultdict, deque
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+BRU_TRANSFER = (0, 4, 5, 6, 7)
+BRU_RETURN = 0
+BRU_BRANCH = 4
+
+
+_CACHE = {}
+
+
+_BOUNDS_WARNED = set()
+
+
+def _warn_bounds(img, who):
+    """Say so, once per image, when a result covers an extent no 4.4.03-pinned figure can be compared to.
+
+    What is left to warn about is the comparison rather than the result: a 4.5.2 routine count and
+    a figure pinned on 4.4.03 are measurements of different extents, and the two differ by more
+    than the builds do. An object carrying no bounds at all still falls back to the globals, and
+    that is a caller passing something that is not an Image.
+    """
+    import sys
+    key = id(img)
+    if key in _BOUNDS_WARNED:
+        return
+    cs, ds = getattr(img, "code_start", CODE_START), getattr(img, "data_start", DATA_START)
+    if (cs, ds) != (CODE_START, DATA_START):
+        _BOUNDS_WARNED.add(key)
+        print("funcs.%s: this result covers the image's own %#x-%#x (CMS %s), which is not the "
+              "%#x-%#x a figure pinned on 4.4.03 was measured over -- the two are not comparable"
+              % (who, cs, ds, getattr(img, "build", "?"), CODE_START, DATA_START),
+              file=sys.stderr)
+
+
+def successors(img):
+    """bundle -> set(bundle). Direct control flow only; calls are not edges."""
+    key = ("succ",) + img_key(img)
+    if key in _CACHE:
+        return _CACHE[key]
+    order = img.order
+    succ = defaultdict(set)
+    for n, a in enumerate(order):
+        bru = [o for o in img.bundles[a].ops
+               if o.slot == "BRU" and o.type in BRU_TRANSFER]
+        uncond = any(o.type == BRU_BRANCH and not o.ind and not (o.cond & 1)
+                     for o in bru)
+        ret = any(o.type == BRU_RETURN and not (o.cond & 1) for o in bru)
+        for o in bru:
+            if o.type == BRU_BRANCH and (o.cond & 1):
+                continue                      # a call: control comes back
+            if o.type == BRU_RETURN:
+                # A return's target is the LINK REGISTER, and `o.target` on these words is 0
+                # -- the absence of an immediate, not an address. Adding it put a successor
+                # edge to 0x000000, which is not a bundle, on 1,405 sites image-wide. Walks
+                # that test `in img.bundles` swallowed it silently, which is why it survived.
+                # This is the very fabrication uv-18 warned the A0.3 fix would introduce; it
+                # was already here, and at 1,405 sites rather than 59.
+                continue
+            if o.target is not None and not o.ind:
+                succ[a].add(o.target)
+        if not uncond and not ret and n + 1 < len(order):
+            # A call target is a KNOWN routine head -- something calls it -- so never
+            # let a fall-through edge merge across one. The call-target rule's error is
+            # that it MISSES heads, never that it invents them, so its heads are
+            # reliable boundaries and CFG connectivity is used only to find the ones it
+            # cannot see. Without this, 198 fall-through junctions chain adjacent
+            # routines together and the largest "routine" comes out at 17,653 bundles.
+            if order[n + 1] not in img.calls:
+                succ[a].add(order[n + 1])
+    _CACHE[key] = succ
+    return succ
+
+
+def entry_set(img, include_dispatch=True):
+    """Every address that plausibly starts a routine, with provenance counts."""
+    _warn_bounds(img, "entry_set")
+    ent = {}
+
+    def add(a, why):
+        if a in img.bundles:
+            ent.setdefault(a, set()).add(why)
+
+    for t in img.calls:
+        if img.code_start <= t < img.data_start:
+            add(t, "call")
+    if include_dispatch:
+        for finder in (find_tables, find_tables_byref):
+            for _, tgts in finder(img):
+                for t in tgts:
+                    add(t, "dispatch")
+        for _, tgts in find_keyed_tables(img):
+            for t in tgts:
+                add(t, "dispatch-keyed")
+    for val in getattr(img, "const_refs", {}):
+        if img.code_start <= val < img.data_start:
+            add(val, "const")
+    add(img.code_start, "segment")
+    return ent
+
+
+def ownership(img, entries=None, succ=None):
+    """(owner, entries) where owner[bundle] is a frozenset of owning entries."""
+    _warn_bounds(img, "ownership")
+    succ = succ if succ is not None else successors(img)
+    entries = entries if entries is not None else entry_set(img)
+    eset = set(entries)
+    # propagate each entry's label forward, stopping when another entry is reached
+    owner = defaultdict(set)
+    for e in eset:
+        owner[e].add(e)
+    work = deque(eset)
+    while work:
+        u = work.popleft()
+        lab = owner[u]
+        for v in succ.get(u, ()):
+            if v in eset:
+                continue                    # an entry begins its own routine
+            new = owner[v] | lab
+            if new != owner[v]:
+                owner[v] = new
+                work.append(v)
+    return owner, entries
+
+
+def partition(img, succ=None):
+    _warn_bounds(img, "partition")
+    succ = succ if succ is not None else successors(img)
+    owner, entries = ownership(img, succ=succ)
+    code = [a for a in img.order
+            if img.code_start <= a < img.data_start]
+    bodies = defaultdict(list)
+    shared, unowned = [], []
+    for a in code:
+        o = owner.get(a) or set()
+        if len(o) == 1:
+            bodies[next(iter(o))].append(a)
+        elif len(o) > 1:
+            shared.append(a)
+        else:
+            unowned.append(a)
+    return {"entries": entries, "bodies": bodies, "shared": shared,
+            "unowned": unowned, "code": code, "owner": owner}
+
+
+
+
+# What the operand marks carried, stated once instead of per line.
+OPERAND_NOTES = [
+    'An 8-bit immediate prints as a decimal. Whether the processor sign-extends or zero-extends it is established for 4 opcodes: 0x0cb zero-extends, and 0x103, 0x123, 0x13b sign-extend. For every other opcode that carries one, the sign reading is the default this disassembler prints and the zero reading is a live rival -- wherever the byte has bit 7 set, the two differ by 256.',
+    "A load or store prints the selector naming the address space it reaches, as `sel=20` or `[sel13:144]`. Which operand field carries the selector follows a rule read off opcode bit 2 for the whole family, and two opcodes have that position measured on a live part, 0x044, 0x050: the load's selector field alone was moved into the store half and the load still wrote its destination, and the store's two register fields were exchanged at one selector with the written word following the data field. For the rest, the selector's position rests on the family rule and nothing measured about the individual opcode.",
+]
+
+# The gloss and the basis for every mnemonic, embedded. GLOSS_ROWS is
+# (mnemonic, gloss, basis index) in printing order; GLOSS_BASIS holds each distinct
+# basis once. `--legend` prints them grouped.
+GLOSS_BASIS = [
+    "No name is established for the encoding in that slot, so the nine opcode bits print in place of a mnemonic. Encodings that ARE named still print the bits at some of their sites -- six (opcode, ALU1) pairs on CMS 4.5.2 and seven on 4.4.03: each name was measured only over operations whose OWN type field is 0, which in an ALU1 word is what bits 29-31 hold, that slot never carrying the bundle header; the renderer declines to carry the name to a site of any other type, so a line of bits here does not mean the pair is unnamed -- it means the name's evidence does not reach this operand type.",
+    "Read off the x86 interpreter's own one-byte decode table, in this image, on two builds. All six of the one-byte opcodes the architecture defines as this operation reach this encoding, in all four of the table's decode rows, with the width field carrying the operand size the architecture fixes at every cell -- four of the six executing the operation and the two direction-reversed forms materializing its instruction word for the shared emit helper instead. What separates this operation from the plain form of its own base family is one thing the architecture fixes, a carry or borrow input, and the opcodes for the plain form reach a different native encoding, so the two are separated by the architecture rather than by a reading here. Over all 2,048 cells of the eight decode rows no other x86 block reaches this encoding, which is what excludes an arithmetic helper the handlers use for their own bookkeeping. The stem is the vendor's own word, from the 253-entry atom mnemonic table CMS 4.1.7 carries. WHERE THE CARRY COMES FROM IS NOT SETTLED: a flag register read inside the operation, a third register operand and an operand the form bits select all predict this same map. No measurement on a live part has reached it.",
+    "Read off the x86 interpreter's own one-byte decode table, in this image, on two builds. For every opcode the x86 architecture defines as this operation, in all four of the table's decode rows, the handler the table names both materializes this native instruction word for the emit helpers and executes the operation itself, and the width field carries the operand size the architecture fixes. The eight x86 arithmetic and logical operations reach seven different native opcodes in handlers that are otherwise identical down to the operand pair, so an operation that would agree with this one on some operands -- a bitwise or, a subtraction of a negated operand -- is excluded by the opcode its own x86 instruction reaches instead. Where this name also prints for an encoding of the same base that no x86 opcode reaches, it is carried there by the operand-form and condition-selection bits, each established elsewhere in this disassembler, and the gloss says which encodings those are. For two of the encodings this is also settled against a measurement on a live part that the rival readings fail, and those two say so in their own gloss.",
+    "Read off the x86 interpreter's own one-byte decode table, in this image, on two builds. For every opcode the x86 architecture defines as this operation, in all four of the table's decode rows, the handler the table names carries this native operation on the register the architecture's own rule for that opcode fixes, with the immediate the rule fixes, so the architecture supplies both the sign and the magnitude. The eight x86 arithmetic and logical operations reach seven different native opcodes in handlers that are otherwise identical, so an operation that would agree with this one on some operands is excluded by the opcode its own x86 instruction reaches instead. A measurement on a live part was attempted for this encoding and returned no reading; the gloss says what stopped it.",
+    "Carried onto this encoding from another encoding of its own base, or more than one, whose operation is read off the x86 interpreter's one-byte decode table, along the axes that separate them: the operand-form bits, the condition-selection bits and the long-immediate bit. Each axis is established elsewhere in this disassembler rather than assumed here, but no x86 opcode reaches this encoding, so what stands behind the name is that the axes compose. The gloss says what this encoding's own population does and does not settle.",
+    "Read off the x86 interpreter's own one-byte decode table, in this image, on two builds, and what fixes the operation is the quantity the architecture says the handler must compute rather than an opcode named for it. No x86 instruction is a 32-bit-immediate form of this operation, so the reading comes from handlers whose required result the architecture states exactly: a prefix that must move a table base by a whole row in either direction, a byte-register write that must clear one byte field and preserve the other three, or a flag instruction that must set or clear one numbered flag bit. Only one operation produces the stated result at every one of those, and the gloss names them. Occurrences whose first source is the zero register are excluded from the reading, because there an add, an or and an exclusive or return the immediate alike. The base's register form is reached by the x86 opcodes the architecture defines as this operation, and this encoding differs from it in the long-immediate bit alone.",
+    "Read as an add whose third operand is a small constant split across two fields, one in the opcode and one in the instruction word, so what looks like an access width is part of that constant. The grid of the two fields is established for the family: across six builds of this program no cell of it gives the constant zero, which is what the plain add is for, and the field that would be an access width runs inverted against every other operation of its form, rarest at the value that is the 32-bit default. ONE of the encodings this name covers is settled for itself against a measurement on live parts that the rival readings fail, and the same encoding carries a second constant pinned from outside by a signature round-trip, so one encoding is known to carry two different constants -- which is the observation a width field cannot produce. The others rest on their own operand population plus their position in the grid, and two of them have a live-part observation that is weaker than the first encoding's: each row's gloss says which it is, and what the measurement did not reach.",
+    "Carried onto this encoding from another encoding of its own base along the axes that separate them, exactly as `x86-table-join-carried' states, with no x86 opcode reaching this encoding -- and ONE of the two slots this name covers has since been measured on a live part, through the x86 decode-table row for a two-byte opcode the architecture leaves undefined, with every rival reading answering at least one case with a different word than the part returned. So the operation is settled for that slot against evidence independent of the derivation, while the name on the other slot still rests on the axes composing. The gloss says which slot was measured.",
+    "Read off the x86 interpreter's own one-byte decode table, in this image, on two builds: every opcode the architecture defines as this operation reaches a handler whose live operation is this encoding, in all four of the table's decode rows, and the width field carries the operand size the architecture fixes at every cell, so an operation agreeing with this one on some operands is excluded by the opcode its own x86 instruction reaches instead. AND ONE of the two slots this name covers has since been measured on a live part, through the x86 decode-table row for a two-byte opcode the architecture leaves undefined, with every rival reading answering at least one case with a different word than the part returned. The other slot is not reached by that store and keeps the table join alone; the measurement does not carry to it, because which slot a bundle puts an operation in is not what the store selected. The gloss says which slot was measured and what the measurement does not settle.",
+    "A COINED NAME. What the base computes is read off the x86 interpreter's one-byte decode table, or off a measurement on a live part, and is not in doubt -- but this encoding is one of the two operand forms whose low byte is neither a register number nor a plain 8-bit immediate, and no evidence in this project says what that byte holds. So the family's own word would assert a second register operand the encoding does not have. The name carries the base's operation and the operand-form field's own value, which is in the opcode, and withholds the rest. No x86 opcode reaches this encoding in a position whose meaning the architecture fixes.",
+    'Rests on an argument about this encoding in this slot: its operands, its callers, its position in a structure, or a measurement at a single value. Nothing outside that argument settles it.',
+    "One of the two encodings this name covers is settled for itself against a measurement on a live part that the rival readings fail. The other rests on an argument about its own encoding -- its operands, its callers, its position in a structure -- and the measurement does not carry to it. The axis the two differ on is in the name's own gloss.",
+    'Settled for this encoding in this slot against a measurement on a live part that the rival readings fail. The gloss names what was measured and what it does not reach.',
+    "The branch unit's word carries no opcode field, so what the operation is follows from the bundle's branch type. This type's reading is settled against evidence independent of the derivation that names it.",
+    "The branch unit's word carries no opcode field, so what the operation is follows from the bundle's branch type. This type's reading rests on an argument about the encoding itself, that its condition field is populated across all sixteen codes, which a single-valued field could not be; nothing outside that argument settles it.",
+    "Two of this operation's three parts are read from its own population and the third is left out of the name. The comparison is in the equality half of its four-base block: it takes a zero operand at about three quarters of its sites where the block's two measured ordering members take one at under four percent, and over the sites where one operand is a known constant both unsigned orderings are constant over the whole range of the other and are therefore excluded, while both equalities survive -- with the same test reproducing at 0x028 the bound this table already holds, both of its equalities surviving while its two orderings fall, and at a second sibling the ordering this table records there. The destination combines rather than being replaced: bundles that hold two of these operations in the two arithmetic slots write one and the same destination at ninety-one percent, where both slots read the state before the bundle so a plain destination would make one of each pair dead, and the same test over bundles holding two plain destinations returns none of nearly four thousand. WHICH operator combines is NOT established: the identity element the destination carries when a chain starts comes out SPLIT between the two candidate identities at comparable counts, so the name says that the result accumulates and does not say how. Which of the two equalities it is, and the role of the low byte in the operand form that has no second witness in the image, are also open and the gloss says which encodings those are.",
+    "This name covers one population of its encoding, split out by a field rather than by the opcode, and that population was settled against a measurement on a live part that the rival readings fail. The encoding's other population is a different operation under the pair's own name, and the pair's grade is that one's, since no measurement reaches it. The gloss names which field splits them and what the measurement does not cover.",
+    'The 32-bit immediate word belongs to the first ALU slot and never to the second, with no exception in the image. The word prints on a line of its own where the bundle carries one and no operation in that bundle took it.',
+    "Read as a no-operation from the encoding's own population. Each of the two spellings this name covers is one word: every site of it in every one of six builds of this program carries identical operand fields, while the load and the store of the same unit carry over three thousand distinct operand combinations each in all six. The two spellings trade places between builds with the number of them conserved -- one build spells the whole filler population the first way and a later one spells it the second, while each encoding keeps its own small population of sites with live register fields unchanged -- so neither spelling is an operation the other could not stand in for. Two independent fields agree about which sites are filler at every site of the base in the second arithmetic slot. The destination field names a guest register, and reading it as a destination would break three and a half thousand producer-to-consumer chains of that register which this program's own instruction scheduler laid down. One of the two spellings has been placed in both arithmetic slots of payloads planted and executed on live parts, where it neither faulted nor disturbed the registers, the store channel or the control flow around it, and where a whole bundle of two of them stood in for an operation under test. The second spelling has since been written into that build, which holds no site of it, and executed in the second arithmetic slot at two operand shapes: with both source fields naming one register, the destination came back holding its own prior value, which no function of the sources could have produced, so that spelling leaves its destination and the condition flags alone as well. What no measurement of this shape settles is whether the operation has an effect that no register and no memory cell shows.",
+    "The no-operation this name describes is an encoding's all-zero form, and that form is settled for itself: the word has been placed in both arithmetic slots of payloads planted and executed on live parts, where it neither faulted nor disturbed the registers, the store channel or the control flow around it. The name prints at none of those sites, a filler slot being suppressed, and at 214 others -- every one of which carries a real three-register operand triple and a non-zero form field where the filler's is zero. Those 214 are a different operation of the same encoding, three of them carrying one register triple at three access widths, and nothing measured here names them: the name reaches them from the encoding's own record alone. The two fields that separate the two populations agree at every site of this encoding in this slot in all six builds, and the live population is the same 214 sites in each of them.",
+    "Read as a no-operation from the encoding's own population. Across six builds of this program every one of its sites carries the same operand fields, one word with no exception in any build, while the load and the store of the same unit carry over three thousand distinct operand combinations each in all six; and the one field it does carry changed value between the earliest build and the five later ones at every site at once, which an operand selecting anything cannot do. Its three high bits belong to the containing bundle rather than to the operation: at all but twenty-one of its sites one of them is the bundle's second commit flag and the other two are zero. It sits where the bundle format leaves the unit nothing to do. All but those twenty-one sites are in the only four-word format, whose fourth word is always this unit's, and it fills that word in half of every such bundle while taking the unit's word in three hundredths of one percent of the two-word bundles, where the choice is free; it shares a bundle with a live operation more often than either the load or the store does. A memory-ordering primitive placed for ordering would not be confined to the forced word of one format, and the shape such a primitive needs, a live access in both neighboring bundles, is depleted here against a matched null. Under a reading that it is a real access its fields name one cell, and nothing else in the program ever reads that cell. A second encoding prints the same name, recognized by its operand fields being entirely zero; that one has no record of its own, and the operand test is what keeps it from being read as a real access. Neither has been placed on a live part, and what no measurement of this shape settles is whether either has an effect that no register and no memory cell shows.",
+    "Carried onto this encoding from another of its own base whose operation is read off the x86 interpreter's own decode structures, along the axes that separate them: the operand-form bits, the condition-selection bit and the long-immediate bit. Each axis is established elsewhere in this disassembler rather than assumed here, but no x86 opcode reaches this encoding, so what stands behind the name is that those axes compose. The gloss says what this encoding's own population does and does not settle.",
+    "Read off the x86 interpreter's own decode structures in this image, on two builds. Either every opcode the x86 architecture defines as this operation reaches, in all four of the table's decode rows, a handler that both materializes this native instruction word and executes the operation itself; or the operation sits at a named branch of a decode ladder over one register field whose branch order the architecture fixes, walked per branch value. The width field carries the operand size the architecture fixes at every cell. The other operations of the same x86 group reach different native opcodes in handlers that are otherwise identical down to the operand pair, so an operation that would agree with this one on some operands is excluded by the opcode its own x86 instruction reaches instead. Every site of this encoding in the image lies inside one of the handlers so reached, or the gloss says how many do not. Where the route is a ladder, the branch index is not the architecture's listing order carried over: the field the nodes test is shown to be built right-aligned in its own bit order, every affine re-indexing of it is enumerated against the branches the architecture predicts, and one survives.",
+    'The register bank and the read-or-write direction are positions in the opcode, and the read and write halves pair across the whole family: of the routines that touch the link register, 651 both read and write it, and they read it early in the body and write it back late. For one of the encodings this name covers there is no record at all, and the same name still prints there.',
+    "The two slots this name covers rest on different evidence. ONE is settled against a measurement on a live part that the rival readings fail: a bundle carrying this encoding was composed and run through the x86 decode-table row for a two-byte opcode the architecture leaves undefined, with both operands supplied by the probe, and every rival reading answers at least one case with a different word than the part returned. THE OTHER has one x86 opcode reaching it whose required result the architecture states exactly, so what fixes the operation there is the quantity rather than an opcode named for it, and of the readings its base family admits only one produces that result at the operands the definition forces. The gloss says which slot is which and what the measurement does not reach: a composed bundle says what an encoding does when executed and says nothing about which of the image's own sites have their results consumed.",
+    "Read as a conditional select from six forced anchors in this image spanning every populated condition class, both values of the undetermined bit and both operand forms, with no counterexample across a 177-site register-form sweep and an 87-site immediate-form sweep. Most of these encodings have no record of their own, and one has a record naming a different operation, so for those the family reading is what the name rests on. One of them, condition class 2's bit3 = 1 register form, has since been measured on live parts at two condition states with its own word held identical, and the two states are MUTUALLY INVISIBLE in both directions: a producer on either state writing last leaves the other state's select exactly where its own producer put it. Twelve runs over two parts, every cell pre-registered, with the first direction reproduced cell-for-cell on the second part. HOW MANY PHYSICAL REGISTERS CARRY THOSE TWO STATES IS NOT SETTLED AND NO EXPERIMENT OF THIS SHAPE CAN SETTLE IT: one register holding two disjoint bit-fields predicts every one of the twelve cells identically to two registers. That is why the noun here is the STATE throughout. The discriminator is a whole-register read through the special-register bank, bank and number unknown, which is a scan.",
+    'a cell of a family grid whose axes are each measured on a live part at other cells of the same grid, with the cell itself unmeasured: here opcode bit 2 as the guest flag write and the operand form as the destination width, measured at form 3 and form 1 and carried to the remaining three of six. The measurement that would settle each is named in its record',
+    "NO x86 opcode reaches this encoding's base, and that is recorded rather than smoothed over: the sweep that grounds the neighboring families covered every cell of the interpreter's one-byte table on two builds, and the architecture's own positions for this operation reach a DIFFERENT native base. What stands behind the name is two measurements, both of them stated here. Another encoding of this same base was measured on a live part at a single immediate, where the rival readings each predict a different word and none of them is what the part returned; and the base differs from a second base in this image by exactly the two bits that select which condition pole the operation writes, which the image uses one at a time, so the two are one operation on two poles -- and that second base's operation is settled against evidence independent of the derivation. The gloss says which encoding was measured and what the measurement does not reach.",
+    "Read off the x86 interpreter's own one-byte decode table, in this image, on two builds, where what fixes the operation is the QUANTITY the architecture requires the handler to compute rather than an opcode named for the operation. The x86 instruction at these cells is defined in terms of the operand size minus a count, the handler materializes that operand size onto this operation's own first source, and what consumes the result is the shift the definition names. The constant takes both of the values the architecture fixes, one per decode row, so a reader that found one constant and called it the operand size would pass on one row and fail on the other. The operand order follows from the same cells by range: the reverse order is negative at every one of them and cannot be the shift amount the instruction needs. The cells fall in one arithmetic slot, and the gloss says the other slot's sites are carried along the slot axis rather than reached. The base's condition-writing encoding is reached by the x86 opcodes the architecture defines as this operation, and this encoding differs from it in the condition bit alone.",
+    "Read off the x86 interpreter's own one-byte decode table, in this image, on two builds, and the reading is two-sided. Every x86 opcode that reaches this encoding is an instruction the architecture defines as this operation, or as the comparison the architecture defines as this operation keeping only the flags, and no other x86 opcode reaches this encoding's base at any cell of either table. The width field carries the operand size the architecture fixes at every one of those cells. One of the architecture's own opcodes for this operation carries no operation of the base at all, and the gloss names it. The eight x86 arithmetic and logical operations reach seven different native opcodes in handlers otherwise identical down to the operand pair, so a rival that would agree with this one on some operands is excluded by the opcode its own x86 instruction reaches instead; and one ModRM ladder carries all eight of them over a single operand pair, where six branches reproducing the architecture's own encoding of them is the control on the walk that assigns the other two. No measurement on a live part has reached this encoding and the sweep is over the images alone.",
+    "A COINED NAME. What the base computes is established, but this encoding sets BOTH of the two opcode bits that select which condition pole the operation writes, and every other named encoding of this base and of its pole twin sets one of them at a time. The condition evidence for the family was taken under that one-at-a-time convention, so it does not reach an encoding outside it, and the family's own condition-writing word would carry a claim no measurement supports. The name carries the base's operation and the two bits' own values and says nothing more.",
+    "The register bank and the read-or-write direction are positions in the opcode, and the name comes from that family reading alone. There is no record for the encoding, so nothing beyond the family's shape stands behind the name.",
+    "The register bank and the read-or-write direction are positions in the opcode, and all eight combinations are present. Which of this opcode's two populations the encoding belongs to is then settled by its own fields: the unused-field encoding at every one of its sites in all six builds of this program, and an index operand that falls inside the special-register numbering the bank's read and write forms span, where an operand that is a general register sits at the chance rate for a set that size. The operand roles of the register form were measured on a live part; that measurement does not reach this encoding, whose second operand is in the instruction word, and the gloss says so.",
+]
+
+GLOSS_ROWS = [
+    ('<nine opcode bits>', 'not a mnemonic and not identified: the nine opcode bits, printed because no name is established for this encoding in this slot. They are printed in BINARY so that the fields inside the opcode stay legible -- the operand form is the low two bits, the condition pole is bit 2 and the long-immediate form is bit 7, and each of those is read off this line directly', 0),
+    ('adc.c', "add two registers with the carry input, writing the condition -- x86's `ADC`, whose six one-byte opcodes all reach this encoding over four decode rows on both builds. The register half of the block is the ALU1 slot's 9 sites and the accumulator-immediate half the ALU0 slot's 3, with the width field equal to x86's operand size at every cell. Where the carry comes from is not identified: a flag read inside the operation, a third register operand and an operand the form bits select all predict the same table", 1),
+    ('add', "add `ra` and `rb` into `rd` without writing a condition. This is the operation the x86 interpreter uses for a string instruction's pointer advance, where the width field carries the ADDRESS size rather than the operand size, and for adding a segment base to an offset to form a linear address; x86 writes no flags in either, which is what distinguishes it from the condition-writing member of the same base. The form-1 encoding this name also covers, whose low byte is neither a register nor a plain immediate, is reached by no x86 opcode, its low byte is not the small signed addend the form-2 encoding carries, and its role is not identified. On a TM5900 part under CMS 4.5.2-12-11, with the decode-table entry for `0x0f 0x37` pointed at this operation, `rd` = `%r7` took EDI `0xffffffff` to `0x00000000` and `0x41414141` to `0x41414142` -- the second operand held 1 -- and the flags came back as the preceding instruction left them, identical across all four inputs and with the carry flag following a preset of 0 and of 1, where the condition-writing member of the same base moved them with the result", 2),
+    ('add.c', "add `ra` and `rb` into `rd` and write the condition -- x86's `ADD`, at the width the instruction's operand size fixes. This is the one operation of its base an x86 opcode names directly, and the interpreter computes it on the guest register image for x86's three add-to-accumulator opcodes at byte, 16-bit and 32-bit width, each one bundle ending in a branch to the dispatch loop. The two encodings this name also covers, whose low byte is neither a register nor a plain immediate, hold one site and six between them in the two ASCII-adjust handlers, two of the six discarding the result and keeping the condition alone. On a TM5900 part under CMS 4.5.2-12-11, with the decode-table entry for `0x0f 0x37` pointed at this operation, `rd` = `%r0` took EAX `0xffffffff` to `0x00000006` at the 32-bit width and to `0xffffff06` at the byte width -- the second operand held 7, and that one input is the only one of four that separates the widths, the carry stopping inside the low byte with the upper 24 bits preserved. The carry flag came back set at exactly the input whose sum carries out of the operation's own width and the sign flag at exactly the input whose result has its own width's top bit set, so the condition is written at the width the value is. A bitwise or, an exclusive or, a subtraction, a bitwise and and an instruction that never wrote each predict a different word at that input and none of them is what the part returned. The control two-byte opcode `0x0f 0x3f` stayed at the `#UD` raiser and raised SIGILL in 144 of 144 rows, with both opcodes raising at all 60 rows before the first store and all 36 of the re-check after the restore", 2),
+    ('addi', "add the sign-extended 8-bit immediate the instruction carries to `ra` into `rd`. x86's `PUSH` and `POP` fix the sign as well as the magnitude: the four shared helpers carry this operation on the guest stack pointer with immediates -2 and -4 for a push and +2 and +4 for a pop, which is the architecture's own signed stack delta at both operand sizes, and a subtraction of the same immediate would move the pointer the wrong way at all four. The instruction-pointer advance in a push-immediate handler is 1, 2 or 4 by the immediate width the architecture fixes. Over the whole image the in-place adjustments of the stack-pointer register open and close frames that cancel exactly at 643 of 653 pairs, against 40 of 222 under the same pairing rule on every other in-place destination. A measurement on a part was attempted and returned nothing: the only two bundles whose immediate-form operation of this base writes a register a guest program can read both carry a memory access in the same bundle, and that access faulted at every row", 3),
+    ('addi.c', 'add an 8-bit immediate and write the condition. No x86 opcode reaches this encoding, so it is carried by the operand-form bits of the plain immediate form and by the condition bit of the condition-writing register form, both of which the decode table grounds for their own encodings. Its eighteen sites take four immediate values, all negative and fourteen of them -1, with the destination usually the same register as the source -- the shape of a counter decrement whose condition a branch reads -- but a field holding one symbol at nearly every site is also what a fixed encoding field looks like, and nothing here separates the two', 4),
+    ('addil', "add a 32-bit immediate to a register, `rd` = `ra` + the immediate. The reading comes from the decode table's own geometry: the prefix handlers move the register holding the current decode row's base by a whole number of rows, and the table is eight rows of 0x400 bytes. The two-byte escape adds 0x1000, four rows; the operand-size prefix adds 0x800 at a row whose operand-size attribute is 16 and subtracts it at a row where it is 32; the address-size prefix adds 0x400 and subtracts it the same way. A prefix TOGGLES its attribute, so the handler has to move the base up or down depending on where it already is, and both directions appear at one x86 opcode. That pair is what kills the rivals: a bitwise or cannot move a base down and would set twenty-two bits out of the negative immediate, an exclusive or the same, a bitwise and cannot increase, and a merge of disjoint fields cannot produce the negative offset at all. 12 of the 44 occurrences in table-reached handlers have a live first source and are the ones read; at the other 32 the source is the zero register and the operation is a constant load, where an add and an or agree. This disassembler's own constant propagation resolves memory addresses through the same reading, which is corroboration from an instrument rather than a second test, since it holds no rival model", 5),
+    ('addk', "add two registers and a small constant, 1 through 14, that the opcode and the instruction word carry between them. The constant is measured on live parts for ONE of the eight encodings this name covers, the base opcode in the second arithmetic slot, where an acceptance boundary in this program's own update path moves by one with it: that encoding returned 3 on two parts and two generations of this program, at two unrelated input counts and on two kinds of region, and a second site of the same encoding carries 2, pinned from outside by a signature that only validates over the range the 2 produces. Two further encodings have a weaker line: in the build the parts run they take one register pair two operations apart and the addresses their results name came back off a part four bytes apart, which the width reading cannot give, while what fixes each address absolutely is an unmeasured reading of a third operation. The remaining five rest on their own operand population and their position in the grid, and three of those have at most four sites each", 6),
+    ('and', "bitwise and of two registers, `rd` taking the bitwise and of `ra` and `rb`, with the condition bit clear so no condition pole is written. The base is the architecture's own AND, read off its condition-writing encoding, and this one differs from that in the condition bit alone -- whose role as the condition write is measured in this disassembler rather than assumed. No x86 opcode reaches this encoding: its sixteen cells in the sweep are the stack-frame, far return and interrupt handlers, where the architecture fixes nothing about a bitwise and. Neither of its slots discards its result, against the condition-writing encoding at 73.8%, which is the difference the bit makes. ONE OF THE TWO SLOTS THIS NAME COVERS WAS MEASURED ON SILICON and the other was not: a bundle whose ALU0 slot carries this operation at halfword width, reached through the x86 row-7 entry for an undefined two-byte opcode, returned ffff0000 from ffffffff and 41410000 from 41414141, which an or, an exclusive or, an add and a dead subject each answer with the operand itself. The ALU1 slot keeps the argument above and nothing of the measurement carries to it", 7),
+    ('and.c', "bitwise and of two registers writing a condition pole -- the architecture's own AND, at the width the instruction's operand size fixes. This is the encoding of its base that the interpreter's decode table reaches directly: every opcode the architecture defines as AND, over byte, 16-bit and 32-bit operands and both operand orders, reaches a handler whose live operation is this one, 36 cells per build with both sources live. The architecture's own AND-and-discard instruction reaches THE SAME operation at sixteen further cells, which is its own definition reproduced and is what no family rule predicts. An or, an exclusive or, an add, a subtract and the two carry forms are each excluded by the opcode their own x86 instruction reaches instead, and one group of handlers puts seven of those native opcodes side by side on a single operand pair. What is not settled: which flag each condition pole holds. THE ALU0 SLOT OF THIS ENCODING WAS MEASURED ON SILICON and the ALU1 slot was not: pointed at through the x86 row-7 entry for an undefined two-byte opcode, it returned the bitwise and of the guest register and its second operand at every case and every flag mode, where 41414141 against a second operand of 7 separates an and, an or, an exclusive or, an add and a dead subject by five distinct words. The same opcode at byte width left the upper three bytes of the destination standing", 8),
+    ('and_f1', "bitwise and at the first of the two operand forms whose low byte is neither a register nor a plain immediate. The base is the architecture's own AND; what the low byte holds is unrecorded, and the renderer prints it as a raw byte for that reason. 115 sites over two slots", 9),
+    ('and_f1.c', 'bitwise and at operand form 1, writing a condition pole. The base and the condition bit are both established; the low byte is not. 11 sites over two slots', 9),
+    ('and_f2', "bitwise and at the second of those two operand forms. No cell of either build's decode table carries this form of this base, so a form-2 reading established in another base is not borrowed. 56 sites over two slots", 9),
+    ('andi', "bitwise and of a register with an 8-bit immediate. The base is the architecture's own AND and this encoding is its plain-immediate operand form, a form this disassembler establishes relationally rather than by assertion. No x86 opcode whose meaning is an and reaches it: the cells that look like the architecture's AND opcodes are in the two-byte decode rows, where those same bytes are the control- and debug-register moves. An attempt to measure this exact encoding on a live part returned no reading, because its one fully attested bundle writes its own source register, under which an instruction that wrote and one that never wrote predict the same cell", 4),
+    ('andi.c', 'bit test: and with an 8-bit immediate, result discarded. Its result goes to the discard register at more than nineteen sites in twenty against none at all for the plain 8-bit and of its own base, its immediate is a single bit at more than nine sites in ten against one in four, and a branch reading the condition pole follows most of its sites. Those three separations are what the name rests on, and they establish a test of selected bits whose result is thrown away rather than that the operation is a bitwise and; that word comes from the base', 10),
+    ('andi_2.c', "and with an 8-bit immediate, setting the `b6` condition pole; the result goes to a real register at 19 of the ALU1 slot's 714 sites and is discarded at the rest", 11),
+    ('andil', "bitwise and of a register with a 32-bit immediate, `rd` taking the bitwise and of `ra` and the immediate. All 58 of its occurrences in table-reached handlers have a live first source, so there is no constant-load case to discount, and two groups fix the operation. The four opcodes that load an 8-bit immediate into a high byte register each carry this operation with the mask 0xffff00ff on the four guest registers whose high byte those opcodes write, in the architecture's own register order; the flag-to-high-byte load carries the same mask on the accumulator. And the instruction that clears the direction flag carries the mask 0xfffffbff, the complement of bit ten, while its set-the-flag sibling carries a bitwise or of bit ten -- one architectural clear-and-set pair, two native operations, each with the immediate its own direction needs. An or with those masks would set twenty-four bits, an add would carry across the field boundary, and an exclusive or would toggle, which cannot clear a flag that is already clear. The base's register form is reached by every opcode the architecture defines as AND, and this encoding differs from it in the long-immediate bit", 5),
+    ('andil.c', "bit test: and with a 32-bit immediate, result discarded. The same three separations from the plain 32-bit and of its own base, on 404 sites that all consume a 32-bit immediate: the result is discarded at 99.8% against none, the immediate is a single bit at 86.4% against 10.8%, and a branch reading the condition pole follows 262 of the 284 sites that have one. The discard alone does not carry it -- two other operations of the same form discard as often with immediates that are rarely one bit -- so the immediate is the separating axis. As with the 8-bit form, what this establishes is the bit test and not the bitwise and, which is the base's word", 10),
+    ('andil_2.c', "and with a 32-bit immediate, setting the `b6` condition pole; the value and the condition are both measured on a live part, the value as `ra` and-ed with the immediate and written to a real destination, and the condition as that result's zero read by a type-5 `br.eq`. The result is discarded to %sink at 692 of the ALU0 slot's 707 sites, where a write cannot be read. Not reached: the 12 ALU1 sites, and the 15 branch conditions other than `eq`", 12),
+    ('andn', "bitwise and of the first source with the complement of the second: each result bit is set where the first source has a one and the second a zero. Read back through the device-0 dispatcher's config-write merge on two parts in two builds -- every branch of that merge keeps the old value outside a lane mask and takes the new value inside it, so a value read out of a merged cell constrains this operation, and a subtract, an and, an or, an exclusive or, an or-not, a move of either source and the reversed and-not each fail one of the two read-back rows. The operand ORDER rests on that algebra rather than on a direct swap, and the ALU0 slot of this opcode is a separate record the measurement does not reach", 12),
+    ('br', 'unconditional branch to an address the instruction carries', 13),
+    ('br.6.<cond>', "conditional branch in the branch unit's type-6 encoding; the suffix names the condition", 14),
+    ('br.7.<cond>', "conditional branch in the branch unit's type-7 encoding; the suffix names the condition", 14),
+    ('br.<cond>', 'branch when the condition holds; the suffix names it, and the sixteen names are those of the x86 conditional jumps', 13),
+    ('br.cK', "branch whose condition field is set in a type that does not consult it; the suffix names the field's value, and `K` stands for it", 13),
+    ('call', 'branch, leaving the return address in the link register', 13),
+    ('call.lr', 'branch to the address the link register holds, and leave the return address there in its place', 13),
+    ('cmpacc_f1', "the operand form of base 0o04 whose low byte is neither a register nor a plain immediate, the base's register member being a trap on unequal sources rather than a compare that accumulates. Neither what this encoding does nor what that byte means was measured, and the name is the retired reading's spelling", 15),
+    ('cmpacci', "an 8-bit immediate form of base 0o04, whose register member traps when its two sources differ rather than accumulating a compare. What this encoding does was not measured, and its name is the retired reading's spelling", 15),
+    ('dec16.c', "decrement the low 16 bits of `ra` into `rd`, the upper 16 preserved, writing the condition and leaving the carry pole alone -- x86's `DEC` at operand size 16. On a TM5900 part under CMS 4.5.2-12-11, with the decode-table entry for `0x0f 0x37` pointed at this operation, `rd` = `%r3` took EBX `0x12340000` to `0x1234ffff` -- the borrow stopping inside the low half, where the 32-bit sibling returned `0x1233ffff` from the same input, which is the one input of the three that separates them -- with the zero flag clear, the sign flag set, the carry pole unchanged from both 0 and 1, and EAX untouched. Eight of the nine ALU0 sites are the interpreter's guest-register array and are what the measurements covered; the ninth computes on a temporary inside x86's `0xff` ModRM group and no measurement reached it", 12),
+    ('dec32.c', "decrement all 32 bits of `ra` into `rd`, writing the condition and leaving the carry pole alone -- x86's `DEC` at operand size 32. Measured in the same runs as `dec16.c`: EBX `0x12340000` returned `0x1233ffff` where the 16-bit sibling returned `0x1234ffff`, with `0x41414141` to `0x41414140` and `0xffffffff` to `0xfffffffe` agreeing between the two widths and so separating nothing. The control two-byte opcode `0x0f 0x3f` stayed at the `#UD` raiser and raised SIGILL in 54 of 54 rows, before the first store and again after the restore", 12),
+    ('divstep', "one step of a restoring division: shift the first source left by one, bring the incoming quotient bit in as the carry, and subtract the second source ONLY where the shifted value is at least as large, which the routine that runs it holds at the divisor for the whole sequence; the quotient bit is whether that subtraction fired, and it reaches the shift sharing the bundle, which brings it in at bit 0, so a 32-bit quotient is 32 bundles. Every one of these 392 sites has such a shift beside it and none of the 1,590 that are a special-register write under this encoding's own name does", 16),
+    ('imm', "not an operation: the bundle's 32-bit immediate word, on a line of its own", 17),
+    ('inc16.c', "increment the low 16 bits of `ra` into `rd`, the upper 16 preserved, writing the condition and leaving the carry pole alone -- x86's `INC` at operand size 16. The eight ALU0 sites are the interpreter's guest-register array and are what the measurements on a part covered; the one ALU1 site is a branch of x86's `0xff` ModRM group computing on a temporary, and no measurement reached it", 11),
+    ('inc32.c', "increment all 32 bits of `ra` into `rd`, writing the condition and leaving the carry pole alone -- x86's `INC` at operand size 32. The eight ALU0 sites are the interpreter's guest-register array and are what the measurements on a part covered; the one ALU1 site is a branch of x86's `0xff` ModRM group computing on a temporary, and no measurement reached it", 11),
+    ('ld', "load a register from memory: the datum at the address the second register field names arrives in the register the destination field names, and the selector field chooses the address space and not the direction. Measured on a TM5900 part under CMS 4.5.2-12-11 by four planted runs, each with its rival cells written down before the part was touched: two addresses four bytes apart, in one payload at one selector, delivered their own two distinct words; a load of a ROM window address returned the word the committed flash dumps hold there, which pins the datum from outside the run; and the same load with its SELECTOR FIELD ALONE moved into the store half still wrote its destination, which is what says the direction is the opcode's. What the selector numeral names, and whether the access is ordered or cacheable, are not settled here", 12),
+    ('ld_2', 'load a register from memory in the second of the two register-form load encodings; the selector chooses the address space, and what the one opcode bit separating it from `ld` adds is not identified', 12),
+    ('ld_hi', "load the high half of a register from memory: the same selector, width and destination as an ordinary load in the bundle above, at an address four bytes higher, so the two accesses fill one register between them. Four fifths of its sites have that partner and the address register is the partner's plus four at every site where the definition resolves; where the partner is absent the destination is still written by something upstream at twice the rate either settled load's destination is, which is what says this encoding completes a register rather than overwriting one. Whether the hardware merges into the register half or performs a distinct operation that this code pairs is not separated", 10),
+    ('ldf', "load one half of a floating-point register from memory. The register field indexes the 32-entry floating-point file rather than the 64-entry integer one: it spans 0 through 31 and no further at every site in six builds, all 32 values present, where the settled integer load puts 0 through 63 in the same six-bit field, and it never names the constant-zero register that the settled store's data field names at one site in eleven. The datum is 80 bits and moves in two operations, which is what the width field selects: the 64-bit significand at the address, or the 16-bit sign and exponent eight bytes above it, so the record is ten bytes and the loops that walk it advance by ten where the settled load and store walk powers of two and never ten. Read as eight bytes plus two, the constant pool these sites address decodes as normalized extended-precision values at nearly three quarters of the addresses that resolve, against a tenth of one percent for the settled load's own addresses and nothing at all for the same addresses read two or four bytes off, and 42 of them hold a named constant -- one, a quarter, one and a half, four, the natural logarithm of two -- beside minimax-fitted thirds and sixths, which is a coefficient table for the x87 transcendentals. One routine saves both files and is the control: it puts 52 integer registers spanning 0 through 61 out through the settled store, then 32 registers spanning exactly 0 through 31 out through this encoding's store partner, then reads the same 32 back through this one. Which of the two register files the architecture calls them, the 32 named registers or their 16 shadows, is NOT separated, and no site was found converting between the 80-bit form and a narrower one, so no conversion is part of the name. The operand rendering is the integer file's and the width suffix is the integer reading; both are a renderer change with its own pins and the record says so", 10),
+    ('ldf64', 'load a 64-bit floating-point datum from memory into a register of the floating-point file: every address that resolves is eight-byte aligned inside one constant table, the word four bytes above is never read on its own, and the polynomial evaluation that consumes the table needs whole doubles. The destination field names no register the integer loads and stores touch -- it spans sixteen values, and in the same routines those opcodes name a register in that span at none of their sites. Whether the file is physically separate or a reserved part of the integer one is not separated, and the selector field takes one value at every site, so a fixed opcode extension is not excluded', 10),
+    ('ldf_2', "load the 64-bit significand of a floating-point register and nothing else, in the second of the two register-form floating-point load encodings. Load direction by the settled load's own selector set at every site, and its four selectors are the paired numerals of the ones the significand-only store uses. The destination field is the field that store reads as its datum: walking forward over the control-flow graph, a site of that store whose data field is this one's destination appears at thirty-seven sites in forty-eight, and at twenty-five of them at the paired selector, where the same test on the eighty-bit pair returns three sites in ten and on the settled integer pair one in eight. The register field stays inside the thirty-two-entry floating-point file on all six builds. A peer reading of one of these sites had the idiom right without a name for the encoding: the value is loaded once outside a loop and stored inside it, which is a fill. What the one opcode bit separating it from the eighty-bit load form adds at the same width is not identified, and one site of the forty-eight carries the other width", 10),
+    ('ldi', "load a register from a fixed slot of a selector's space, the slot number encoded in the instruction", 10),
+    ('ldi_2', "load a register from a fixed slot of a selector's space in the second of the two immediate-form load encodings, the slot number encoded in the instruction. The translator's most-emitted instruction: 153 template sites over 15 building functions, and 553 sites in this image at selectors 4, 5, 6, 20, 21 and 22 with 382 of them selector 6. What the one opcode bit separating it from `ldi` adds is not identified, and the form carries no access width at all", 10),
+    ('ldi_3', "load a register from a fixed slot of a selector's space in the third of the immediate-form load encodings, the slot number encoded in the instruction. Load direction by the settled store's and settled load's own selector sets at every site; the destination field is read downstream over the control-flow graph at nineteen sites in twenty against a shuffled null of fourteen, which is the figure the special-register record of this same base used as its known-high control while its own subject scored one site in thirteen. Fifty-two of its fifty-four sites address one cell, and the store encoding of the same base writes that cell's paired slot. The destination field never leaves the low thirty-two registers, on any of six builds, where the settled load puts sixty-one values in the same six-bit field -- so the file is not the integer one, and whether it is the floating-point file this base family indexes or the special-register file this base's no-register-operand form indexes is NOT separated. What the two opcode bits separating it from the first immediate-form load add is not identified", 10),
+    ('nop', 'no operation, in an arithmetic slot; the base has two spellings of it and a build uses one or the other', 18),
+    ('nop.2', "the second spelling's name, which prints only at the sites where its register fields carry a real triple and its form field is non-zero -- a different operation of the same encoding, and not identified", 19),
+    ('nop.lsu', 'no operation, in the load/store slot, which is the slot the only four-word bundle format always carries and this word fills in half of every such bundle', 20),
+    ('or', "bitwise or of two registers, with the condition bit clear, and the register-to-register move or register clear when a source is the zero register -- which is most of what it does. In the interpreter's table-reached handlers it occurs 1,289 times and 1,253 of those have the zero register on a source, where an or, an add and a pass-through are one observation and the site settles nothing about its own opcode. The base is the architecture's own OR, read off its condition-writing encoding, and this one differs from that in the condition bit alone. No x86 opcode reaches it in a position whose meaning the architecture fixes", 4),
+    ('or.c', "bitwise or of two registers writing a condition pole -- the architecture's own OR, at the width its operand size fixes. This is the encoding of its base that the interpreter's decode table reaches directly: every opcode the architecture defines as OR, over byte, 16-bit and 32-bit operands and both operand orders, reaches a handler whose live operation is this one, 20 cells per build with both sources live, and the two cells whose handler only emits materialize this operation's own instruction word. An add that agrees wherever the operands are disjoint is excluded by the architecture's ADD reaching a different native opcode in a handler of identical shape. Its base's 8-bit-immediate form was separately measured on a live part, and the two legs elect the same operation. THE ALU0 SLOT OF THIS ENCODING WAS ITSELF MEASURED ON SILICON and the ALU1 slot was not: 41414141 against a second operand of 7 returned 41414147, where an add returns 41414148, an exclusive or 41414146, an and 00000001 and a dead subject the operand itself. At byte width the same opcode wrote 00000007 where the word width wrote 00000207 in the same flag mode, so the width field truncates the write", 8),
+    ('or_f1', "bitwise or at the first of the two operand forms whose low byte is neither a register nor a plain immediate. The base is the architecture's own OR. 700 sites over two slots, the largest of these populations, and nothing here reads its low byte", 9),
+    ('or_f2', "bitwise or at the second of those two operand forms. No cell of either build's decode table carries this form of this base. 114 sites over two slots", 9),
+    ('ori', "bitwise or with an 8-bit immediate, and the load of a small constant when the source is the zero register. The base's operation is read off the x86 interpreter's own decode table -- every opcode the architecture defines as OR reaches its condition-writing encoding in all four decode rows on both builds -- and that encoding was then MEASURED on a live part, where one input separates an or from an add, an exclusive or, an and and a dead subject by five distinct words. This encoding differs from the measured one in the operand-form bits alone. Its own measurement shows it writes its destination and returns the immediate, which excludes an and and a non-write; that run's source is the zero register, where an or, an add and an exclusive or agree, so the separation comes from the measured sibling and not from here", 4),
+    ('ori.c', 'bitwise or of a register with an 8-bit immediate, writing a condition pole. No x86 opcode reaches this encoding, and both of its axes come off its own base rather than from elsewhere: the plain-immediate operand form is the form of the sibling measured on a part, and the condition bit is the bit of the encoding the decode table reaches. The claim is that the two compose. Nineteen sites, which settle nothing on their own', 4),
+    ('oril', "bitwise or of a register with a 32-bit immediate, and the load of a 32-bit constant when the source is the zero register. 119 of its 239 occurrences in table-reached handlers have a live first source and are the ones read. The instruction that sets the direction flag carries this operation with the immediate 0x400, bit ten, while the instruction that clears the same flag carries a bitwise and with that bit's complement; the five segment-override prefixes all set the same two bits of one decode-state register, and the architecture permits a prefix to repeat, under which an exclusive or would clear what the first occurrence set and an add would carry out of the field; and the eight floating-point escape opcodes merge a opcode-indexed field and a row-indexed field into one index, which is what an or is for. This disassembler's own closure of the 8-bit-immediate sibling's sign extension rests on this encoding being an or with a live source. What is not settled: the constant propagation takes this immediate only at a zero source, because taking it at a live one fabricated 112 resolved addresses, so the result at the 1,160 live-source sites is unknown even though the operation is read", 5),
+    ('probe_x86', 'a load used to walk a caller-supplied x86 address one page at a time', 10),
+    ('probe_x86_2', 'the second load of that same page walk, paired with the first in one loop', 10),
+    ('rcl', "rotate left through the carry by a count the second register operand carries, which the x86 architecture defines as rotating the operand with the carry above it. x86's group-2 ladder puts this base at that branch, one of four distinct rotate opcodes. NO CARRY IS OBSERVED: the handler adds nothing to the opcode, so the operation is the opcode's, but nothing in the image shows a carry bit entering or leaving it and the through-carry half of the name rests on what the architecture requires the handler to compute", 21),
+    ('rcl.c', "rotate left through the carry by a count the second register operand carries, writing a condition pole -- the encoding x86's rotate-left-through-carry branch reaches, at 3 of this encoding's 3 sites in the image. The carry is not observed; a plant at one operand under both carry-in states is the test that would show it", 22),
+    ('rcr', 'rotate right through the carry by a count the second register operand carries. Its three sites lie in one run of 0x210 bytes, all write and read one register, none is preceded by the selector that supplies a count and none lies in a handler the decode table reaches -- so three sites support no statistic of their own and the name rests on the base and the form bits', 21),
+    ('rcr.c', "rotate right through the carry by a count the second register operand carries, writing a condition pole -- the encoding x86's rotate-right-through-carry branch reaches, at 3 of this encoding's 3 sites in the image. The carry is not observed, as at the left-hand base", 22),
+    ('rdsr', 'read a special register, bank 0', 23),
+    ('rdsr1', 'read a special register, bank 1', 23),
+    ('rdsr2', 'read a special register, bank 2', 10),
+    ('rdsr3', 'read a special register, bank 3', 10),
+    ('ret', 'return: branch to the address the link register holds', 13),
+    ('ret.<cond>', 'return when the condition holds; the suffix names the condition', 13),
+    ('ret.cK', "return whose condition field is set in a type that does not consult it; the suffix names the field's value, and `K` stands for it. At every site of this form in the six builds this project decodes, the branch goes through a register the word names rather than through the link register, which the text does not state", 13),
+    ('rol', "rotate left by a count the second register operand carries, the bits leaving the top re-entering at the bottom. x86's group-2 ladder puts this base at its plain rotate left and gives the rotate through carry a base of its own, so the two are separate opcodes; no carry is observed at either", 21),
+    ('rol.c', "rotate left by a count the second register operand carries, writing a condition pole -- the encoding x86's plain-rotate-left branch reaches, at 3 of this encoding's 3 sites in the image. What separates this base from the rotate through carry is the branch the ladder decodes, not a measured carry", 22),
+    ('rol_f1', 'rotate left at the first of the two operand forms whose low byte is neither a register nor a plain immediate, with that byte inside the word width at both of its sites and its role open', 21),
+    ('roli', 'rotate left by an amount the instruction carries, with that amount inside the word width at every site', 21),
+    ('ror.c', "rotate right by a count the second register operand carries, writing a condition pole -- the encoding x86's plain-rotate-right branch reaches, at 3 of this encoding's 25 sites in the image. The other 22 lie outside every handler the decode table reaches and write one register, so the name covers a population the ladder does not", 22),
+    ('ror_f1', 'rotate right at the first of the two operand forms whose low byte is neither a register nor a plain immediate, with that byte inside the word width at every site and its role open', 21),
+    ('ror_f2', 'the same rotate right at the second of those two forms, whose low byte is the single value 8 at all sixteen of its sites -- one distinct value, which is a fixed field as readily as a count', 21),
+    ('rori', 'rotate right by an amount the instruction carries, with that amount inside the word width at every site', 21),
+    ('sar', "arithmetic right shift by a count the second register operand carries, the sign filling the vacated positions. x86's own group-2 ladder puts this base at its arithmetic right shift, and the base's immediate form was measured on a live part as that operation with the logical reading eliminated", 21),
+    ('sar.c', "arithmetic right shift by a count the second register operand carries, writing a condition pole -- the encoding x86's arithmetic-right-shift branch reaches, at 3 of this encoding's 3 sites in the image", 22),
+    ('sar_f1', 'arithmetic right shift at the first of the two operand forms whose low byte is neither a register nor a plain immediate. Every value that byte takes at every site of every such form of this block lies inside the word width, over two to nineteen sites and one to three distinct values, which a fixed encoding field satisfies as well -- so the name states the operation and not the operand', 21),
+    ('sar_f2', 'the same arithmetic right shift at the second of those two forms, with the same bound on its low byte and the same open question about it', 21),
+    ('sari', 'arithmetic right shift by an amount the instruction carries, the sign filling the vacated positions. Measured on a live part over four boots at three words and three counts, with the third cell written down before the plant and returned: a logical right shift, a left shift, a rotate right, a signed divide truncating toward zero, a sign-extend from a bit, a bit index as the bit and as the mask, a field width, the clamp of the two operands and a dead instruction each predict a word the part did not produce, and the divide differs in the last hex digit at both counts, so the operation floors. Its count reaches 31 and no site carries 0, so the behavior there is untested', 12),
+    ('sbb', "subtract two registers with the borrow input, leaving the condition alone. THE ALU1 SLOT IS MEASURED: a bundle carrying this encoding was composed and run on a live part through an undefined two-byte x86 opcode, with both operands set by the probe, and 0x41414141 against 1 returned 0x41414140 at carry 0 and 0x4141413f at carry 1 while 0 against 0 returned 0 and 0xffffffff -- the two carry presets differing by exactly one, which a plain subtract cannot produce and a non-writing instruction contradicts at three of six rows. The flags followed the preset alone at every row, so the operation writes no condition. THE ALU0 SLOT IS ONE SITE reached by x86's `SALC`, which the architecture defines as setting AL to 0xff when the carry is set and 0x00 when it is clear while affecting no flag: only a subtract with borrow gives that from two zeros, where a plain subtract, an add, an add with carry, an or, an and and an exclusive or each give 0x00 at both carry states. WHAT THE MEASUREMENT DOES NOT REACH: 387 of the ALU1 slot's 397 sites carry one word whose three register fields are all the same, computing the negated borrow, and whether anything reads that destination at those sites is a fact about the sites rather than the opcode", 24),
+    ('sbb.c', "subtract two registers with the borrow input, writing the condition -- x86's `SBB`, whose six one-byte opcodes all reach this encoding over four decode rows on both builds. Nine of the ALU1 slot's 13 sites and all 3 of the ALU0 slot's are inside those handlers; the other FOUR carry register triples at width 0, which no reading here establishes and which no decode cell reaches, so what they add is a width whose meaning is open. Where the borrow comes from is not identified", 1),
+    ('scaled_index', 'address arithmetic: a base register plus an index register times four', 10),
+    ('scaled_index2', 'address arithmetic: a base register plus an index register times two', 10),
+    ('scaled_index8', 'address arithmetic: a base register plus an index register times eight', 10),
+    ('scaled_indexi', 'address arithmetic: an index register times four plus an 8-bit immediate', 10),
+    ('sel.cK', 'conditional select: the destination takes one source when the condition holds and the other when it does not; K is the raw three-bit condition class out of the opcode, not a condition name, and opcode bit 3 -- which this spelling also drops -- selects WHICH of two condition states is read, measured on live parts for class 2', 25),
+    ('sel_2.c2', "conditional select in condition class 2, whose opcode bit 3 is clear: the destination takes the first source when the condition holds and the second when it does not. THE MEASUREMENT IS IN THE REGISTER FORM -- the condition moved with the operation's own word held identical -- and it does not carry to the imm8 form, where the second source is a literal. The encoding one bit away prints `sel.c2` in the register form and reads the OTHER condition STATE, so the two are not one operation: a producer writing the one state moves this encoding's output and leaves that one's unmoved, and the other producer the reverse, measured in both directions on two parts. How many physical registers hold the two states is NOT settled and the invisibility measurements cannot settle it. Which of the sixteen conditions class 2 names is narrowed to four and not settled", 11),
+    ('sel_2.c3', "conditional select in condition class 3, whose opcode bit 3 is clear: the destination takes the first source when the condition holds and the second when it does not. The reading rests on this encoding's own sites: every one of the 198 that render here is reached by a producer writing the condition state bit 3 selects, while the 56 sites of the same opcode in the other operand type are reached by none and print their bit pattern instead; and one loop in the shipped code overruns its own buffer on ordinary input under every rival reading. Which of the sixteen conditions class 3 names is a derivation from the branch unit's table, not a measurement", 10),
+    ('shl', 'shift left by a count the second register operand carries', 21),
+    ('shl.c', "shift left by a count the second register operand carries, writing a condition pole -- which is the encoding the x86 shift-left branch reaches, at six of this encoding's seven sites in the image. One further branch of the same ladder, two bases away, was separately measured on a live part as an arithmetic right shift, which is what the ladder puts there and what a shifted branch assignment would have contradicted", 22),
+    ('shl1s', "shift the source left by one and bring in a bit at the bottom, at the form of this base with the condition bit of the opcode clear; it ends a run rather than repeating, and whether the bit it brings in is the step's or a constant is what separates it from the other form", 12),
+    ('shl1s.c', "shift the source left by one and bring in the quotient bit of the divide step sharing the bundle, which is set exactly where that step's subtraction fired, while publishing the bit shifted out of the source's top as the carry and the parity of the result's low byte -- x86's own two shift flags, which is what the condition form of this base amounts to. The low byte of the word takes no part and neither does the destination's prior value, and the result chains into the next site's source, so a run of these assembles a quotient one bit per step while handing each step the next bit of the dividend", 12),
+    ('shl1s_f1', 'shift the source left by one and bring in the quotient bit of the divide step sharing the bundle, at the first register form and without the guest flag write, which is what ends an eight-step chain rather than repeating inside it', 26),
+    ('shl1s_f1.c', 'shift the source left by one and bring in the quotient bit of the divide step sharing the bundle, writing one byte of the destination and leaving its upper three alone, where the form of this base that takes an immediate writes the whole word; it writes the guest carry and parity flags, and what the low byte of its own word does is open, a source of zero making a shift count and a width field predict the same rows', 12),
+    ('shl1s_f2', 'shift the source left by one and bring in the quotient bit of the divide step sharing the bundle, at the second register form and without the guest flag write, one site to each of the five sixteen-step chains it ends', 26),
+    ('shl1s_f2.c', "shift the source left by one and bring in the quotient bit of the divide step sharing the bundle, at the operand form the sixteen-step divide chains run, writing a halfword where the immediate form writes the whole word and the first register form one byte; the size belongs to the form, the low byte's 2-bit field reading the same value at all three", 12),
+    ('shl_f1', 'shift left at the first of the two operand forms whose low byte is neither a register nor a plain immediate. Every value that byte takes at every site of every such form lies inside the word width, which an immediate that is not a shift count is not confined to', 21),
+    ('shl_f1.c', 'shift left by one writing one byte of the destination and the guest flags, at the operand form whose low byte is a register plus a 2-bit write width', 12),
+    ('shl_f2', 'shift left at the second of those two operand forms, with the same bound on its low byte', 21),
+    ('shl_f2.c', 'shift left writing a condition pole, at the second of the two forms whose low byte carries a register and a width rather than a shift count', 21),
+    ('shli', "shift left by an amount the instruction carries. Its immediate field is eight bits wide and holds 1 through 31 and nothing else at every one of its sites in five builds, with all 31 values used, where the add of an 8-bit immediate in the same slot and the same bit positions runs over the whole 0 to 255 range -- so the field is a shift count for a 32-bit datum. The direction is read off this program's own instruction emitters: two of them take a register number, apply this operation with the immediate 8 and with 14, and combine the result with a fixed template word whose register fields begin at bits 8 and 14 and are zero in the template, which only a left shift satisfies. A ROTATE IS SEPARATED FROM A SHIFT ON SILICON, which the two emitter sites could not do: a composed bundle carrying this operation at the count 30 returned c0000000 from 80000003, where a rotate by the same count returns e0000000 and a right shift 00000002. The companion case, the same count over 00000003, is where a shift and a rotate agree, and the part returned the word both predict -- so the two cases differ in the operand alone", 12),
+    ('shli.c', 'shift left by a count the instruction carries, writing a condition pole. Its immediate lies inside the word width at every site', 21),
+    ('shr', "logical right shift by a count the second register operand carries, zeroes filling the vacated positions. x86's group-2 ladder puts this base at its logical right shift and the arithmetic one two bases below, so the two are separate opcodes and the distinction is the base", 21),
+    ('shr.c', "logical right shift by a count the second register operand carries, writing a condition pole -- the encoding x86's logical-right-shift branch reaches, at 3 of this encoding's 4 sites in the image", 22),
+    ('shr_f1', 'logical right shift at the first of the two operand forms whose low byte is neither a register nor a plain immediate, with that byte inside the word width at every site and its role open', 21),
+    ('shr_f2', 'the same logical right shift at the second of those two forms, with the same bound on its low byte', 21),
+    ('shri', "logical right shift by an amount the instruction carries. Measured on live parts at the immediate 2: this program computes a block count as a length plus three, shifted right by two, through one site of this encoding, and compares that count against one its caller hands in, so a disagreement comes back as a status word. All four residues of the length were run and all four were accepted, which a left shift, any other count and any non-zero constant added before the shift each fail at some residue; the same run is what pins that added constant to zero. That measurement does not reach logical against arithmetic, its operand being positive, where the two predict the same word. THIS ENCODING'S OWN OPERATION REACHES THAT AXIS ON SILICON, at the count 4 over operands whose top bit is set: ffffffff returned 0fffffff, where an arithmetic shift returns ffffffff and a rotate the same, and 80000003 returned 08000000, where a rotate returns 38000000. Two operands carry that elimination separately. x86's group-2 ladder putting this base at the logical right shift and the arithmetic one two bases below now agrees with the part rather than standing in for it", 12),
+    ('shri.c', 'logical right shift by a count the instruction carries, writing a condition pole. Its count lies inside the word width at every site', 21),
+    ('st', "store a register to memory: the register the second field names is written to the address the third names, and the selector field chooses the address space and not the direction. This encoding is how a planted word is delivered and read back, so the word that lands is observed off a part on every one of hundreds of runs and differs from run to run; the two register fields have been exchanged at one selector with the stored word following the data field, and a nonce rather than the address register's own value is what lands, which is what separates the two. Whether the store is ordered, posted or write-combining is not settled here, since every run reads the cell after a reboot", 12),
+    ('st_2', "store a register to memory in the second of the two register-form store encodings, with the settled store's field layout exactly: the selector field takes seven values and every one is in the settled store's own selector set, and the data field takes thirty and is written upstream at three times its own chance rate. What the one opcode bit separating it from the settled store adds is not identified, and the two spellings sit at opposite values of that bit from the two load spellings", 10),
+    ('stf', "store one half of a floating-point register to memory, the half the width field selects: the 64-bit significand at the address, or the 16-bit sign and exponent eight bytes above it. The selector decides the direction and the register field indexes the same 32-entry floating-point file the load form reads, on the same evidence -- 0 through 31 and no further at every site in six builds, never the constant-zero register. Its 64-site run inside the routine that saves the machine writes all 32 indices at both widths through a pointer advancing by ten, and the integer save two hundred bytes earlier in the same routine uses the settled store over 0 through 61. Its own resolved addresses hold no extended-precision value at all, which is what a store target in an unwritten image should hold and is the check on the load form's rate", 10),
+    ('stf_2', "store the 64-bit significand of a floating-point register and nothing else, in the second of the two register-form floating-point store encodings. Store direction by the settled store's own selector set at every site, the register field inside the 32-entry floating-point file at every site, and the width field takes one value here where the first encoding splits its sites evenly between two -- so no sign-and-exponent half pairs with it. The pointer it walks advances by sixteen or thirty-two and never by the ten the first encoding's record needs, which is a sixteen-byte slot holding an eight-byte field. What the one opcode bit separating it from the first encoding adds is not identified; the same bit relates two other load/store encodings where it is also unidentified. At 68 sites in 15 clusters the address-register test is inside its own null, so the third field being the address rests on the operand-form group rule and not on this encoding's own measurement", 10),
+    ('sti', "store a register to a fixed slot of a selector's space, the slot number encoded in the instruction", 10),
+    ('sti_2', "store a register to a fixed slot of a selector's space in the second of the immediate-form store encodings, the slot number encoded in the instruction. Store direction by the settled store's own selector set at every site, and the data field is written upstream over the control-flow graph at every one of its sites against a shuffled null of two in three. Its three cells are all cells the first immediate-form store writes, and the paired slot of one of them is what this base's immediate-form load reads. The data field is not in the integer file: it never names the constant-zero register, which the first immediate-form store names at one site in seven, and it never leaves the low thirty-two registers, which that encoding leaves at seven sites in ten. Which thirty-two-entry file it does index -- the floating-point one this base family uses, or the special-register one this base's no-register-operand form indexes -- is NOT separated", 10),
+    ('sub', "subtract two registers, `rd` = `ra` - `rb`, writing the second of the two condition poles. NO x86 opcode reaches this base: the architecture's own subtract and compare opcodes, in all four decode rows, reach a different native base, and a sweep over every cell of the interpreter's one-byte table on two builds found no cell of this one in any position whose meaning the architecture fixes as a subtraction. What the name rests on is this base's own 8-bit-immediate form, which on a TM5900 part returned 0 - 100 as the 32-bit word 0xffffff9c from a zero first source, where an add, an or and an exclusive or all return +100 and a bitwise and returns zero; this encoding is that one with the operand-form bits changed. The base the architecture's own subtraction reaches differs from this one in exactly the two bits that select the condition pole, which this image uses one at a time, and that base is settled as a difference with the same operand order. The residual: one immediate, one register pairing, one part, and no x86 position at all", 27),
+    ('sub_2', "subtract two registers, `rd` = `ra` - `rb`, with the condition bit clear so no condition pole is written. The eight cells of the decode table that reach this encoding are all one x86 instruction, the double-precision shift by the count register, whose definition needs the operand size minus the count: the handler puts the operand size on the first source and the count less one on the second, and the result goes into the shift. The constant is 16 at the table's 16-bit rows and 32 at its 32-bit rows, which is what makes it the operand size rather than one number that happened to fit, and the operand order follows from the same cells, since the reverse order is negative there and a negative shift amount is not what the instruction needs. All eight cells are in one arithmetic slot, so the other slot's 588 sites are carried along the slot axis. 915 sites, not one of them discarding the result", 28),
+    ('sub_2.c', "subtract two registers writing the first condition pole, and the encoding x86's own subtraction and its own comparison both reach. Fifteen x86 opcodes reach it at 60 cells per build on two builds, and every one of them is an instruction the architecture defines as a subtraction or a comparison: the subtract block, the whole compare block, the string compare and the compare-and-exchange. No other x86 opcode reaches this base at any cell. What divides a subtract from a compare here is the destination -- the guest register image, a scratch register or the discard register -- together with how the handler leaves, and not any field that names the operation. 2,338 sites over two slots, 98% of them discarding the result, which is a fact about the encoding the compiler reaches for and not about the condition bit", 29),
+    ('sub_b26.c', "subtract two registers at the one encoding of its base that sets BOTH condition-pole bits. Every other named encoding of this base and of the base the architecture's own subtraction reaches sets one of the two at a time, and the family's condition evidence was taken under that convention, so what this encoding writes is not covered by it. Three sites, one slot, which is also too few to read anything from the population", 30),
+    ('sub_f1', 'subtract at the first of the two operand forms whose low byte is neither a register nor a plain immediate. The base subtracts, from a live-part measurement of its 8-bit-immediate form and from its condition-pole twin; the low byte is unread. 367 sites over two slots', 9),
+    ('sub_f1.c', "subtract at operand form 1, writing a condition pole. The base is x86's own subtraction and the condition bit is established; the low byte is neither a register nor a plain immediate and what it holds is unread. It is not constant across the sites, so an operand is there. 535 sites over two slots, every one discarding the result", 9),
+    ('sub_f2', 'subtract at the second of those two operand forms. The decode table reaches it at six cells, all in the loop instructions, where a decrement-and-test is what the architecture fixes but not which operation performs it. 114 sites over two slots', 9),
+    ('sub_f2.c', "subtract at operand form 2, writing a condition pole. No cell of either build's decode table carries this form of this base. The low byte takes six values with 0xff at two thirds of the sites, so it carries something, and what it carries is unread. 56 sites over two slots, every one discarding the result", 9),
+    ('subi', 'subtract an 8-bit immediate from a register', 10),
+    ('subi_2', "subtract an 8-bit immediate from a register and keep the result, with no condition pole written. No cell of either decode table reaches this encoding, so what stands behind the name is its base, which x86's own subtraction reaches, and the operand-form bits. Its own population separates it from a bit test: the result is kept at 66 of its 68 sites where the two named bit tests of comparable size discard it at 95% and 98%, the operation is in place at 56% to 66% against 16% to 22% for the named 8-bit-immediate add, and the immediate is a small power of two at 85% to 97% -- which the strides 1, 2, 4, 8, 16 and 32 are as much as a mask is", 4),
+    ('subi_2.c', "subtract an 8-bit immediate from a register, setting the `b2` condition pole; the result goes to a real register at 10 of the ALU1 slot's 523 sites and 1 of the ALU0 slot's 374, and is discarded at the rest", 10),
+    ('subil', "subtract a 32-bit immediate from a register, `rd` = `ra` - the immediate, writing the second condition pole; the result is discarded at 99.5% of its sites, so this is a compare against a constant. The sweep over every cell of the interpreter's one-byte decode table on two builds found this base at NO cell, against 44, 58 and 239 occurrences for the three other long-immediate siblings in the same sweep, so the detector that found those would have found this: the long-immediate subtract is absent from the x86 interpreter. The name rests on its pole twin instead, the same encoding with the two condition-pole bits flipped, which is read as the 32-bit-immediate condition form of a difference over 187 sites; on this base's register form, whose 8-bit-immediate sibling was measured on a TM5900 part to subtract; and on its own population, where 14.7% of the 32-bit immediates are a single bit against 86.4% and 73.6% for the two long-immediate bit tests, with no overlap. Discarding the result does not separate a compare from a bit test and the single-bit share does. This is the thinnest of the four long-immediate siblings", 27),
+    ('subil_2', 'subtract a 32-bit immediate from a register and keep the result, at four sites. No cell of either decode table reaches this base, so the name rests on those sites. At two of them the immediate is an address: one computes a pointer minus a table base and a conditional select then takes the difference, with a compare of the same two quantities one bundle earlier at the base that differs only in the condition-pole bits; the other computes the stack pointer minus a region base and tests the result against zero. An or, an and or an add of a pointer with a region base leaves neither consumer anything to use', 10),
+    ('subil_2.c', 'subtract a 32-bit immediate from a register, setting the `b2` condition pole; the result is discarded at every one of the 187 sites, so the condition is the only output and reading a value would need a site with a destination of its own', 10),
+    ('wrsr', 'write a special register, bank 0', 10),
+    ('wrsr1', 'write a special register, bank 1', 31),
+    ('wrsr2', 'write a special register, bank 2', 31),
+    ('wrsr3', 'write a special register, bank 3', 31),
+    ('wrsri', 'write an 8-bit immediate into a special register of bank 0, the register chosen by an index in the instruction', 32),
+    ('xlate_x86', "resolve a guest x86 address to its physical address, raising the guest's own page fault when there is no translation for it", 12),
+    ('xor', 'bitwise exclusive-or of two registers', 21),
+    ('xor.c', 'bitwise exclusive-or of two registers writing a condition pole -- the encoding every x86 exclusive-or opcode reaches, and the one whose whole population in this image is inside those handlers, twelve sites of twelve', 22),
+    ('xor_f1', 'bitwise exclusive-or at the first of the two operand forms whose low byte is neither a register nor a plain immediate. No cell of either decode structure reaches this form, so its low byte is unread here', 21),
+    ('xor_f2', 'bitwise exclusive-or at the second of those two operand forms', 21),
+    ('xori', 'bitwise exclusive-or of a register with an 8-bit immediate', 21),
+    ('xoril', 'bitwise exclusive-or of a register with a 32-bit immediate. Only the first arithmetic slot carries this reading: the second reinterprets this part of the opcode space and is left unnamed', 21),
+    ('zxtb', "copy `rb`'s low byte into `rd`, zero-extended into the full register; the `ra` field is an unread filler and the width field is 3 at every site", 12),
+]
+def name_basis():
+    """What each mnemonic the listing prints rests on, stated in words."""
+    import textwrap
+    # NOT EVERY ROW IS A MNEMONIC. Two spellings a listing prints in the mnemonic column name no
+    # operation -- the bundle's immediate word, and the nine opcode bits an encoding with no
+    # established name falls back to -- and each says so in its own gloss, which opens `not a`.
+    # Counting rows called the first of them a mnemonic on the line that declares it is not one.
+    nonop = [m for m, g, _b in GLOSS_ROWS if g.startswith("not a")]
+    out = textwrap.wrap(
+        "%d mnemonics print in a listing, and %d further spellings print where a mnemonic would: "
+        "%s. Each group below shares one basis, stated under its names; where no name is "
+        "established for an encoding, its nine opcode bits print in place of a mnemonic."
+        % (len(GLOSS_ROWS) - len(nonop), len(nonop), ", ".join(nonop)), 92) + [""]
+    for i, basis in enumerate(GLOSS_BASIS):
+        for mnemonic, gloss, b in GLOSS_ROWS:
+            if b == i:
+                out += textwrap.wrap("%-18s %s" % (mnemonic, gloss), 96,
+                                     initial_indent="  ", subsequent_indent=" " * 21)
+        out.append("")
+        out += textwrap.wrap(basis, 92, initial_indent="      ", subsequent_indent="      ")
+        out.append("")
+    out.append("Operands.")
+    out.append("")
+    for note in OPERAND_NOTES:
+        out += textwrap.wrap(note, 92, initial_indent="  ", subsequent_indent="  ")
+        out.append("")
+    return out
+
+def _addr_arg(s):
+    """An address, hex with or without `0x`, or decimal."""
+    s = s.strip()
+    try:
+        return int(s, 16) if s.lower().startswith("0x") or re.fullmatch(r"[0-9a-fA-F]+", s) \
+            else int(s, 10)
+    except ValueError:
+        raise ValueError("not an address: %r" % s)
+
+
+def _range_arg(s):
+    """`LO-HI` or a single address, as a half-open [lo, hi)."""
+    if "-" in s[1:]:
+        cut = s.index("-", 1)
+        lo, hi = _addr_arg(s[:cut]), _addr_arg(s[cut + 1:])
+    else:
+        lo = _addr_arg(s)
+        hi = lo + 8
+    if hi <= lo:
+        raise ValueError("empty range: %s" % s)
+    return lo, hi
+
+
+JSON_SCHEMA = [
+    ("addr", "the bundle's address, which is also its file offset in the image"),
+    ("slot", "ALU0 | ALU1 | LSU | BRU"),
+    ("word", "the 32-bit operation word"),
+    ("text", "exactly what the text listing prints for this operation"),
+    ("op", "the 9-bit opcode, or null for a BRU"),
+    ("name", "this tool's mnemonic for the (opcode, slot) pair, or null where it holds none"),
+    ("select_class", "the raw sel.cK class for a select, else null"),
+    ("select_cond", "the condition that class maps to under class K = BR_COND[2K], a DERIVATION"),
+    ("imm8_extension", "established | default -- `default` means the sign extension is a "
+                       "fallback and not a reading of this opcode"),
+]
+
+
+def _json_row_pub(img, addr, o):
+    """One JSONL row, filling exactly the keys `JSON_SCHEMA` documents."""
+    sc = select_class(o)
+    name = opname(o.op, o.slot) if o.op is not None else None
+    if name is not None and re.fullmatch(r"[01]{9}", str(name)):
+        name = None                        # the 9-bit spelling is not a name
+    return {"addr": addr, "slot": o.slot, "word": o.word, "text": img.fmt_op(o),
+            "op": o.op, "name": name,
+            "select_class": sc[0] if sc else None,
+            "select_cond": sc[1] if sc else None,
+            "imm8_extension": ("established" if o.op in IMM8_EXTENSION_ESTABLISHED
+                               else "default")}
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog="cms-dis",
+        description="Disassemble a CMS image's native VLIW operations.",
+        epilog="Supply your own CMS image. Two operations to a line share one 128-bit bundle "
+               "and issue together.")
+    ap.add_argument("image", metavar="IMAGE", nargs="?", help="a CMS image file")
+    ap.add_argument("range", metavar="LO-HI", nargs="?",
+                    help="the address range to disassemble, half-open; a single address "
+                         "disassembles the one bundle there")
+    ap.add_argument("--words", metavar="LO-HI",
+                    help="dump the raw 32-bit words of a range instead of disassembling it")
+    ap.add_argument("--no-words", action="store_true",
+                    help="leave the raw 32-bit word column out of a listing; the published "
+                         "chapters quote listings in this form")
+    ap.add_argument("--build", action="store_true",
+                    help="identify the image's build and exit")
+    ap.add_argument("--legend", action="store_true",
+                    help="print what each mnemonic rests on, in words, and exit")
+    ap.add_argument("--func", metavar="ADDR",
+                    help="the whole routine containing ADDR, as the partitioner bounds it; "
+                         "the range it prints ENDS AT the last bundle, not one past it")
+    ap.add_argument("--xrefs", metavar="ADDR",
+                    help="every bundle that branches or calls to ADDR")
+    ap.add_argument("--find", metavar="TOKEN",
+                    help="every site whose mnemonic is TOKEN, or whose opcode is 0xNNN")
+    ap.add_argument("--limit", metavar="N", type=int, default=40,
+                    help="rows --find and --xrefs print before summarizing (default 40)")
+    ap.add_argument("--json", action="store_true",
+                    help="emit one JSON object per operation instead of text; --schema "
+                         "documents the fields")
+    ap.add_argument("--schema", action="store_true",
+                    help="print the --json field list and exit")
+    ap.add_argument("--code-start", metavar="ADDR",
+                    help="override the code segment start (goes with --data-start)")
+    ap.add_argument("--data-start", metavar="ADDR",
+                    help="override the data segment start (goes with --code-start)")
+    ap.add_argument("--base", metavar="ADDR",
+                    help="a PAYLOAD rather than an image: the whole file is code from "
+                         "this address, so its length is the bound and no build has to "
+                         "be identified")
+    a = ap.parse_args(argv)
+
+    try:
+        if a.legend:
+            print("\n".join(name_basis()))
+            return 0
+        if a.schema:
+            print("cms-dis --json emits one object per operation, one per line:")
+            for k, d in JSON_SCHEMA:
+                print("  %-16s %s" % (k, d))
+            return 0
+        if not a.image:
+            ap.error("give an image file")
+        if not os.path.exists(a.image):
+            raise ValueError("no image at %s" % a.image)
+        # A PAYLOAD KNOWS ITS OWN BOUNDS and should not have to be told them. `--base` says
+        # the file is a payload: all of it is code from that address, so the data start is
+        # that address plus the file's length and nothing has to be identified. Without it
+        # a reader disassembling their own bytes supplied --code-start and --data-start, and
+        # a wrong pair decodes a different region and says so only on the banner.
+        if a.base is not None:
+            if a.code_start or a.data_start:
+                raise ValueError("--base sets both bounds from a payload's load address; "
+                                 "--code-start and --data-start override an IMAGE's")
+            # AN IMAGE IS INDEXED BY ADDRESS AND A PAYLOAD FILE STARTS AT OFFSET ZERO, so
+            # the bytes are padded up to their load address before the decoder sees them --
+            # the bounds alone decode nothing, because address 0x1b2f00 is past the end of a
+            # 16-byte file. The copy is a temporary; the reader's own file is not touched.
+            base = _addr_arg(a.base)
+            raw = open(a.image, "rb").read()
+            tmp = os.path.join(os.environ.get("TMPDIR", "/tmp"),
+                               "_dis_at_base_%d.bin" % os.getpid())
+            with open(tmp, "wb") as fh:
+                fh.write(bytes(base) + raw)
+            a.image = tmp
+            a.code_start = "0x%x" % base
+            a.data_start = "0x%x" % (base + len(raw))
+            # AND A PAYLOAD'S RANGE IS THE PAYLOAD, so a reader need not restate it.
+            if not (a.range or a.words or a.build or a.func or a.xrefs or a.find):
+                a.range = "0x%x-0x%x" % (base, base + len(raw))
+        # Both or neither: a code base with no data base decodes zero bundles and would
+        # otherwise say nothing about it.
+        if (a.code_start is None) != (a.data_start is None):
+            raise ValueError("--code-start and --data-start go together: a code base with no "
+                             "data base decodes zero bundles")
+        cs, ds = (_addr_arg(a.code_start) if a.code_start else None,
+                  _addr_arg(a.data_start) if a.data_start else None)
+        # An identified build decodes at ITS OWN bounds. An override replaces both, and an
+        # unrecognized image falls to the defaults and says so on the banner.
+        if cs is None and ds is None:
+            known = BUILD_BOUNDS.get(identify_build(open(a.image, "rb").read()))
+            if known:
+                cs, ds = known
+        img = Image(a.image, code_start=cs, data_start=ds)
+        if a.build:
+            print(img.build)
+            return 0
+        if a.words:
+            lo, hi = _range_arg(a.words)
+            for base in range(lo & ~0xf, hi, 16):
+                row = [base + i * 4 for i in range(4)]
+                row = ["%08x" % img.w(x) for x in row if x + 4 <= len(img.data)]
+                if row:
+                    print("%06x: %s" % (base, " ".join(row)))
+            return 0
+        if a.xrefs:
+            t = _addr_arg(a.xrefs)
+            srcs = sorted(img.xrefs.get(t, []))
+            if not srcs:
+                sys.stderr.write("cms-dis: no bundle branches or calls to %#06x. This image "
+                                 "records %d branch targets.\n" % (t, len(img.xrefs)))
+                return 1
+            print("; %d reference(s) to %#06x" % (len(srcs), t))
+            for sa in srcs[:a.limit]:
+                print(img.listing(sa, sa + 8))
+            if len(srcs) > a.limit:
+                print("; %d more, raise --limit" % (len(srcs) - a.limit))
+            return 0
+        if a.find:
+            want = a.find.lower()
+            op_want = None
+            if want.startswith("0x"):
+                try:
+                    op_want = int(want, 16)
+                except ValueError:
+                    pass
+            n = shown = 0
+            for base in img.order:
+                for o in img.bundles[base].ops:
+                    hit = ((o.op == op_want) if op_want is not None
+                           else img.fmt_op(o).split()[0].lower() == want)
+                    if not hit:
+                        continue
+                    n += 1
+                    if shown < a.limit:
+                        print(img.listing(base, base + 8))
+                        shown += 1
+            if not n:
+                sys.stderr.write("cms-dis: no site matches %r. A mnemonic must match the first "
+                                 "token exactly; an opcode is 0xNNN.\n" % a.find)
+                return 1
+            print("; %d site(s)%s" % (n, ", %d shown" % shown if shown < n else ""))
+            return 0
+        if a.func:
+            # THE ROUTINE'S EXTENT comes from the partitioner's owner map, the one block and
+            # predecessor builder, so this view and any analysis over the same image agree on
+            # where a routine ends.
+            seed = _addr_arg(a.func)
+            part = partition(img)
+            owner = part["owner"].get(seed)
+            if not owner:
+                sys.stderr.write("cms-dis: %#06x is in no routine the partitioner owns -- it "
+                                 "may be data, or a bundle every entry shares\n" % seed)
+                return 1
+            body = sorted(set().union(*(part["bodies"][e] for e in owner)))
+            # A SHARED BUNDLE IS IN NO ENTRY'S BODY, so the union above can exclude the very
+            # address asked for and the span below would print a plausible listing of somewhere
+            # else. `--func 0x0a7280` on CMS 4.5.2 printed `routine 0xa6c70-0xa7088` with that
+            # address outside it, because five entries own the bundle and `partition` files a
+            # shared one under `shared` rather than any `bodies[e]`. Refused by name instead, in
+            # the register the unowned case above already uses.
+            if seed not in body:
+                sys.stderr.write("cms-dis: %#06x is a bundle its %d owning entries share, so no "
+                                 "single routine contains it. Ask for one of them: %s\n"
+                                 % (seed, len(owner),
+                                    ", ".join("%#06x" % e for e in sorted(owner))))
+                return 1
+            lo, hi = body[0], body[-1] + 8
+            if not a.json:
+                # THE SPAN BETWEEN THE BODY'S EXTREMES, which is not the same as its bundles: a
+                # body that straddles other routines prints a wide range holding bundles it does
+                # not own, and the count beside it is what says so. On 4.4.03 one entry's body
+                # spans 0xa6920-0x12ac30 over 386 bundles.
+                print("; routine %#06x-%#06x, %d bundles, %d entry/entries"
+                      % (lo, hi - 8, len(body), len(owner)))
+        elif not a.range:
+            ap.error("give an address range, or --words, --build, --func, --xrefs or --find")
+        else:
+            lo, hi = _range_arg(a.range)
+        if a.json:
+            for base in img.order:
+                if not lo <= base < hi:
+                    continue
+                for o in img.bundles[base].ops:
+                    print(json.dumps(_json_row_pub(img, base, o), separators=(",", ":")))
+            return 0
+        text = img.listing(lo, hi, words=not a.no_words)
+        if text:
+            print(text)
+        else:
+            sys.stderr.write("cms-dis: no bundles decoded in [%#x, %#x)\n" % (lo, hi))
+            return 1
+        return 0
+    except (ValueError, OSError) as e:
+        sys.stderr.write("cms-dis: %s\n" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

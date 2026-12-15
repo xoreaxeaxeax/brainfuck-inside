@@ -1,0 +1,267 @@
+#!/usr/bin/env python
+"""smram-sentinel -- write 16 bytes into the SMM handler's own segment and show they stay.
+
+`SM_RAM_CR` at 00:00.0 offset 0x72 carries the SMRAM window's enable, its `SM_OPEN` bit (6) and
+its `SM_LOCK` bit (4). With `SM_OPEN` set, ring 0 addresses the SMM handler's segment directly.
+A 16-byte write at 0xaf800 -- inside the handler's 32 KiB window, above its stack top at 0xaeff0
+and below the state-save map at 0xafe00 -- reads back, and reads back again after the aperture is
+closed and reopened, so the write entered the SMRAM backing store.
+
+    sudo python smram-sentinel                          # read the register, write nothing
+    sudo python smram-sentinel --open                    # open the aperture, read, close it
+    sudo python smram-sentinel --sentinel deadbeef...    # write, close, reopen, read, restore
+    sudo python smram-sentinel --alias 0x070ef800        # read the same bytes with it closed
+
+Runs under Python 2.6 and later, which is what these parts carry.
+
+WHAT IT DOES NOT DO. It refuses any address outside the handler's data region, because the
+handler's code shares the same decode and nothing here establishes that writing it is survivable.
+A closed-aperture read of 0xa0000-0xbffff is uniform whatever SMRAM holds -- the legacy decode
+answers instead -- so this script reports such a read and draws no conclusion from it. It never
+touches flash, and it restores both the register byte and the 16 bytes it wrote.
+"""
+import argparse, binascii, mmap, os, struct, sys
+
+TRANSMETA = 0x1279
+CFG = "/sys/bus/pci/devices/%s/config"
+SM_RAM_CR = 0x72
+TOM = 0x4a                              # the reservation boundary, 64 KiB units
+SM_LOCK, SM_OPEN = 1 << 4, 1 << 6
+CARVE = 0xe0000                         # the carve-out's offset from that boundary
+HANDLER_DATA = (0xaf000, 0xafdff)       # above the stack top, below the state-save map
+WIDTH = 16
+
+
+def cfg_open(dev, write):
+    path = CFG % dev
+    try:
+        return os.open(path, os.O_RDWR if write else os.O_RDONLY)
+    except EnvironmentError as exc:
+        if write and os.path.exists(path):
+            sys.exit("cannot open %s for writing: run as root" % path)
+        sys.exit("%s: %s -- this runs on the part itself, as root" % (path, exc.strerror))
+
+
+def cfg_byte(fd, off):
+    os.lseek(fd, off, os.SEEK_SET)
+    return bytearray(os.read(fd, 1))[0]
+
+
+def cfg_word(fd, off):
+    os.lseek(fd, off, os.SEEK_SET)
+    return struct.unpack("<H", os.read(fd, 2))[0]
+
+
+def alias_of(fd, addr):
+    """Where the carve-out answers in physical memory: boundary + 0xe0000 + (addr - 0xa0000).
+
+    Checked at 0xaf000 and 0xaf800 on a TM5900 appliance whose boundary reads 0x3e800000, in both
+    directions -- a write at either address appears at the other -- and the same offset from the
+    boundary that an HP thin client showed from its own."""
+    return (cfg_word(fd, TOM) << 16) + CARVE + (addr - 0xa0000)
+
+
+def put_byte(fd, off, value):
+    os.lseek(fd, off, os.SEEK_SET)
+    os.write(fd, struct.pack("B", value & 0xff))
+
+
+def identify(fd, dev):
+    os.lseek(fd, 0x00, os.SEEK_SET)
+    vendor = struct.unpack("<H", os.read(fd, 2))[0]
+    if vendor != TRANSMETA:
+        sys.exit("%s is vendor 0x%04x, not Transmeta (0x%04x). `SM_RAM_CR` is the Transmeta "
+                 "north bridge's; aim --device at it." % (dev, vendor, TRANSMETA))
+
+
+def decode(value):
+    return "0x%02x: window %s, SM_OPEN %d, SM_LOCK %d" % (
+        value, "enabled" if value & 0x08 else "off",
+        1 if value & SM_OPEN else 0, 1 if value & SM_LOCK else 0)
+
+
+def _span(off, n):
+    return mmap.PAGESIZE * (((off + n - 1) // mmap.PAGESIZE) + 1)
+
+
+def mem_read(path, addr, n):
+    """seek+read, then mmap. `os.pread` arrived in Python 3.3, and a guest of this era carries 2.6."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except EnvironmentError as exc:
+        sys.exit("%s: %s" % (path, exc.strerror))
+    try:
+        try:
+            os.lseek(fd, addr, os.SEEK_SET)
+            data = os.read(fd, n)
+            if len(data) == n:
+                return data
+        except EnvironmentError:
+            pass
+        page = addr - (addr % mmap.PAGESIZE)
+        off = addr - page
+        m = mmap.mmap(fd, _span(off, n), mmap.MAP_SHARED, mmap.PROT_READ, offset=page)
+        try:
+            return m[off:off + n]
+        finally:
+            m.close()
+    finally:
+        os.close(fd)
+
+
+def mem_write(path, addr, data):
+    """mmap, not write(): a kernel built with CONFIG_STRICT_DEVMEM refuses the write()."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except EnvironmentError as exc:
+        sys.exit("%s: %s" % (path, exc.strerror))
+    try:
+        page = addr - (addr % mmap.PAGESIZE)
+        off = addr - page
+        m = mmap.mmap(fd, _span(off, len(data)), mmap.MAP_SHARED,
+                      mmap.PROT_READ | mmap.PROT_WRITE, offset=page)
+        try:
+            m[off:off + len(data)] = data
+            try:
+                m.flush()
+            except EnvironmentError:
+                # msync on a MAP_SHARED mapping of /dev/mem returns EINVAL on Linux 2.6, and the
+                # store is already visible without it -- a fresh mapping of the same page reads
+                # the written bytes back. Raising here aborted a restore that had nothing left
+                # to do, which is the worst place for an exception.
+                pass
+        finally:
+            m.close()
+    finally:
+        os.close(fd)
+
+
+def show(label, data):
+    print("  %-26s %s" % (label, binascii.hexlify(data).decode("ascii")))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Write 16 bytes into the SMM handler's segment and "
+                                             "show they survive the aperture closing.")
+    ap.add_argument("--device", default="0000:00:00.0", help="the north bridge's PCI address")
+    ap.add_argument("--at", default="0xaf800", metavar="ADDR",
+                    help="where to read or write, inside the handler's data region "
+                         "(default 0xaf800)")
+    ap.add_argument("--open", action="store_true",
+                    help="set SM_OPEN, read, then put the register back")
+    ap.add_argument("--sentinel", metavar="HEX",
+                    help="16 bytes of hex to write with the aperture open; the original bytes "
+                         "are read first and written back at the end")
+    ap.add_argument("--alias", metavar="ADDR",
+                    help="read the carve-out at its physical address instead of through the "
+                         "legacy window: an address, or `auto` to compute it from the boundary "
+                         "register. The aperture is opened for the read and put back")
+    ap.add_argument("--mem", default="/dev/mem", help="the physical-memory device")
+    a = ap.parse_args()
+
+    # THE RANGE CHECK COVERS EVERY PATH THAT WRITES, INCLUDING `--alias`. It used to sit below the
+    # `--alias` branch, which returns before reaching it, so `--alias ... --sentinel --at ADDR`
+    # wrote `--at` unchecked -- the one path that writes was the one path the refusal missed, while
+    # the page said the script refuses any address outside the handler's data window.
+    addr = int(a.at, 0)
+    if not HANDLER_DATA[0] <= addr <= HANDLER_DATA[1] - WIDTH + 1:
+        sys.exit("0x%05x is outside 0x%05x-0x%05x. Above that sits the state-save map the "
+                 "handler rewrites on every entry, and below it the handler's stack and its "
+                 "code; a write to either is not a thing this measured."
+                 % (addr, HANDLER_DATA[0], HANDLER_DATA[1]))
+
+    if a.alias:
+        fd = cfg_open(a.device, True)
+        identify(fd, a.device)
+        stock = cfg_byte(fd, SM_RAM_CR)
+        addr = (alias_of(fd, int(a.at, 0)) if a.alias == "auto" else int(a.alias, 0))
+        print("SM_RAM_CR %s" % decode(stock))
+        show("0x%08x, aperture closed" % addr, mem_read(a.mem, addr, WIDTH))
+        at = int(a.at, 0)
+        original = None
+        try:
+            put_byte(fd, SM_RAM_CR, stock | SM_OPEN)
+            show("0x%08x, aperture open" % addr, mem_read(a.mem, addr, WIDTH))
+            if a.sentinel:
+                # BOTH ADDRESSES READING THE SAME ALL-ONES PROVES NOTHING, so with --sentinel the
+                # check puts known bytes in through the legacy window and looks for them here.
+                sentinel = binascii.unhexlify(a.sentinel.replace(" ", ""))
+                if len(sentinel) != WIDTH:
+                    sys.exit("--sentinel takes exactly %d bytes, got %d"
+                             % (WIDTH, len(sentinel)))
+                original = mem_read(a.mem, at, WIDTH)
+                mem_write(a.mem, at, sentinel)
+                low = mem_read(a.mem, at, WIDTH)
+                high = mem_read(a.mem, addr, WIDTH)
+                show("0x%05x, after the write" % at, low)
+                show("0x%08x, read again" % addr, high)
+                print("  the two %s, so the carve-out %s at its physical address with the "
+                      "reservation untouched"
+                      % (("AGREE", "answers") if high == low
+                         else ("DISAGREE", "does not answer")))
+        finally:
+            if original is not None:
+                mem_write(a.mem, at, original)
+                show("0x%05x restored" % at, mem_read(a.mem, at, WIDTH))
+            put_byte(fd, SM_RAM_CR, stock)
+            print("SM_RAM_CR back to %s" % decode(cfg_byte(fd, SM_RAM_CR)))
+        return 0
+
+    fd = cfg_open(a.device, bool(a.open or a.sentinel))
+    identify(fd, a.device)
+    stock = cfg_byte(fd, SM_RAM_CR)
+    print("SM_RAM_CR %s" % decode(stock))
+
+    if not (a.open or a.sentinel):
+        show("0x%05x, as it stands" % addr, mem_read(a.mem, addr, WIDTH))
+        print("nothing written. --open reads it with the aperture open; --sentinel HEX writes")
+        return 0
+
+    if stock & SM_LOCK:
+        sys.exit("SM_LOCK is set, so SM_OPEN cannot be changed on this part without a reset")
+
+    sentinel = None
+    if a.sentinel:
+        sentinel = binascii.unhexlify(a.sentinel.replace(" ", ""))
+        if len(sentinel) != WIDTH:
+            sys.exit("--sentinel takes exactly %d bytes, got %d" % (WIDTH, len(sentinel)))
+
+    original = None
+    try:
+        put_byte(fd, SM_RAM_CR, stock | SM_OPEN)
+        print("SM_RAM_CR := %s" % decode(cfg_byte(fd, SM_RAM_CR)))
+        original = mem_read(a.mem, addr, WIDTH)
+        show("0x%05x, aperture open" % addr, original)
+        if sentinel is None:
+            return 0
+
+        mem_write(a.mem, addr, sentinel)
+        show("after the write", mem_read(a.mem, addr, WIDTH))
+
+        put_byte(fd, SM_RAM_CR, stock & ~SM_OPEN)
+        closed = mem_read(a.mem, addr, WIDTH)
+        show("aperture closed", closed)
+        if len(set(bytearray(closed))) == 1:
+            print("    uniform, which this read is whatever SMRAM holds, so it says nothing "
+                  "about where the sentinel went")
+
+        put_byte(fd, SM_RAM_CR, stock | SM_OPEN)
+        again = mem_read(a.mem, addr, WIDTH)
+        show("reopened", again)
+        print("  the sentinel %s the aperture closing and reopening"
+              % ("SURVIVED" if again == sentinel else "did NOT survive"))
+    finally:
+        if original is not None and sentinel is not None:
+            put_byte(fd, SM_RAM_CR, stock | SM_OPEN)
+            mem_write(a.mem, addr, original)
+            back = mem_read(a.mem, addr, WIDTH)
+            show("restored", back)
+            if back != original:
+                print("  THE RESTORE DID NOT TAKE: 0x%05x no longer holds what it held" % addr)
+        put_byte(fd, SM_RAM_CR, stock)
+        print("SM_RAM_CR back to %s" % decode(cfg_byte(fd, SM_RAM_CR)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

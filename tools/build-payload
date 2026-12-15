@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""build-payload -- convert payload bytes to the manifest `install-insn` plants, and back.
+
+    build-payload from-binary handler.bin --base 0x1b2f00  > engine.manifest
+    build-payload to-binary engine.manifest                > handler.bin
+    build-payload check engine.manifest handler.bin --base 0x1b2f00
+    build-payload show engine.manifest
+
+THE MANIFEST IS THE INTERFACE, and it is four whitespace-separated columns per line:
+
+    payload0  0x1b2f00 138ac6ff 00000000
+    ^label    ^address ^word    ^what the cell held before the payload was first written
+
+The label is free text with one exception that the planter, not this tool, imposes: `install-insn`
+tests it with `startswith("entry")` and diverts such a row to the entry list instead of planting
+it in place, reporting it rather than silently skipping it. The address is where the word goes in CMS's own memory. The
+word is the little-endian 32-bit value. The fourth column is the PRE-VALUE, which `install-insn
+plant` passes to the write primitive as its claim about the cell's current content -- the
+primitive stores before it checks that claim, so a wrong pre-value is a write that happens and is
+then undone. For a region that was zero before anything was planted, the pre-value is zero.
+
+NOTHING HERE KNOWS WHAT THE PAYLOAD DOES. These are CMS molecules for the part's own VLIW core and
+this tool treats them as opaque words, so a payload from any generator installs the same way. What
+it cannot do is tell you whether your words are valid molecules: a plant of wrong bytes verifies
+clean against its own manifest and stops the core when the opcode reaches it.
+
+WHY `check` EXISTS. A released binary and a released manifest are two copies of the same payload
+and they drift, and the drift is invisible until something compares them.
+
+It was written for a real case: a shipped handler binary of the wrong build sat beside prose
+describing a run the other build produced, so the binary faulted on its first guest page and wrote
+nothing while the text reported a full Hello World run. The binary was swapped for the one the
+prose describes, and `check` now reports every word of the two agreeing.
+
+The shipped bytes also matched no manifest in the tree, not even the 242-word one: they differ
+from the generator's own 242-word manifest in exactly 3 words, all by XOR 0x03800000, which is a
+later correction to the slot mask. So that binary was re-composed from the generator after a fix
+rather than taken from any planted record -- a build in a state no hardware row ever ran.
+"""
+import argparse
+import re
+import sys
+
+
+def die(msg):
+    sys.exit("build-payload: " + msg)
+
+
+def read_manifest(path):
+    """[(addr, word, pre)] sorted by address, refusing anything it cannot parse."""
+    rows, seen, skipped = [], {}, []
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            if line.startswith("#") or not line.strip():
+                continue
+            m = re.match(r"^(\S+)\s+0x([0-9a-fA-F]+)\s+([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s*$",
+                         line)
+            if not m:
+                die("%s line %d is not 'LABEL ADDRESS WORD PRE': %s" % (path, n, line.rstrip()))
+            step, addr = m.group(1), int(m.group(2), 16)
+            # A manifest generator may append an `entry` row naming the decode-table cell, and it
+            # matches the data-row pattern. Counting it as payload made `show` report 281 words
+            # over a 155 KB extent with a gap, and `to-binary` would have emitted that gap as
+            # bytes. The entry is not payload; it is where a payload gets pointed at.
+            if step.lower().startswith("entry"):
+                skipped.append((n, addr))
+                continue
+            if addr in seen:
+                die("%s names 0x%06x at both line %d and line %d" % (path, addr, seen[addr], n))
+            seen[addr] = n
+            rows.append((addr, int(m.group(3), 16), int(m.group(4), 16)))
+    if not rows:
+        die("%s holds no payload rows" % path)
+    for n, addr in skipped:
+        print("build-payload: %s line %d is an ENTRY row (0x%06x), excluded from the payload"
+              % (path, n, addr), file=sys.stderr)
+    rows.sort()
+    return rows
+
+
+def contiguous(rows):
+    """(True, None) if the addresses step by 4 with no gap, else (False, the first gap)."""
+    for (a, _, _), (b, _, _) in zip(rows, rows[1:]):
+        if b != a + 4:
+            return False, (a, b)
+    return True, None
+
+
+def cmd_from_binary(a):
+    data = open(a.binary, "rb").read()
+    if a.base is None:
+        die("from-binary needs --base, the address the first word goes to")
+    if len(data) % 4:
+        die("%s is %d bytes, which is not a whole number of 32-bit words"
+            % (a.binary, len(data)))
+    n = len(data) // 4
+    print("# %d words from %s, laid down contiguously from 0x%06x" % (n, a.binary, a.base))
+    print("# LABEL ADDRESS WORD PRE -- pre-value 0x%08x on every row" % a.pre)
+    print("# Generated by build-payload; the pre-value is a claim about the PART, not about this")
+    print("# file, and it goes stale the moment anything is planted over the region.")
+    for i in range(n):
+        word = int.from_bytes(data[i * 4:i * 4 + 4], "little")
+        addr = a.base + 4 * i
+        print("word%-5d 0x%06x %08x %08x" % (i, addr, word, a.pre))
+    return 0
+
+
+def cmd_to_binary(a):
+    rows = read_manifest(a.manifest)
+    ok, gap = contiguous(rows)
+    if not ok:
+        die("%s is not contiguous -- 0x%06x is followed by 0x%06x, so a flat binary cannot "
+            "represent it without inventing the words in between" % (a.manifest, gap[0], gap[1]))
+    out = b"".join(w.to_bytes(4, "little") for _, w, _ in rows)
+    sys.stdout.buffer.write(out)
+    print("%d words, 0x%06x-0x%06x, %d bytes"
+          % (len(rows), rows[0][0], rows[-1][0], len(out)), file=sys.stderr)
+    return 0
+
+
+def cmd_check(a):
+    rows = read_manifest(a.manifest)
+    data = open(a.binary, "rb").read()
+    base = a.base if a.base is not None else rows[0][0]
+    print("manifest  %d words, 0x%06x-0x%06x" % (len(rows), rows[0][0], rows[-1][0]))
+    print("binary    %d bytes = %d words, laid from 0x%06x" % (len(data), len(data) // 4, base))
+    ok, gap = contiguous(rows)
+    if not ok:
+        print("manifest  NOT CONTIGUOUS: 0x%06x is followed by 0x%06x" % (gap[0], gap[1]))
+    if len(data) % 4:
+        print("binary    %d bytes is not a whole number of words" % len(data))
+        return 1
+    if len(data) // 4 != len(rows):
+        print("\nDIFFERENT PAYLOADS: %d words against %d. These two artifacts are not two copies "
+              "of one payload." % (len(data) // 4, len(rows)))
+        return 1
+    bad = []
+    for i, (addr, word, _) in enumerate(rows):
+        b = int.from_bytes(data[i * 4:i * 4 + 4], "little")
+        if b != word:
+            bad.append((addr, word, b))
+    if bad:
+        print("\n%d of %d words differ; first few:" % (len(bad), len(rows)))
+        for addr, w, b in bad[:5]:
+            print("  0x%06x manifest %08x  binary %08x" % (addr, w, b))
+        return 1
+    print("\nSAME PAYLOAD: %d of %d words agree." % (len(rows), len(rows)))
+    return 0
+
+
+def cmd_show(a):
+    rows = read_manifest(a.manifest)
+    ok, gap = contiguous(rows)
+    pres = sorted({p for _, _, p in rows})
+    print("words       %d" % len(rows))
+    print("extent      0x%06x-0x%06x (%d bytes)"
+          % (rows[0][0], rows[-1][0], rows[-1][0] - rows[0][0] + 4))
+    print("contiguous  %s" % ("yes" if ok else "no -- gap after 0x%06x" % gap[0]))
+    print("bundles     %s" % (len(rows) // 2 if len(rows) % 2 == 0 else "%.1f (odd word count)" % (len(rows) / 2)))
+    print("pre-values  %s" % ", ".join("0x%08x" % p for p in pres[:4]))
+    print("residues    %s" % ", ".join(
+        "%d mod 16: %d words" % (r, sum(1 for addr, _, _ in rows if addr % 16 == r))
+        for r in (0, 4, 8, 12)))
+    print("entry word  0x%08x  -- pass this to install-insn as --engine" % rows[0][0])
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="build-payload",
+        description="Convert payload bytes to an install-insn manifest, and back.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__[__doc__.index("    build-payload from-binary"):])
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("from-binary", help="flat binary -> manifest on stdout")
+    s.add_argument("binary")
+    s.add_argument("--base", type=lambda x: int(x, 16), required=True,
+                   help="address of the first word, e.g. 0x1b2f00")
+    s.add_argument("--pre", type=lambda x: int(x, 16), default=0,
+                   help="pre-value for every row (default 0, correct for an untouched region)")
+    s.set_defaults(fn=cmd_from_binary)
+
+    s = sub.add_parser("to-binary", help="manifest -> flat binary on stdout")
+    s.add_argument("manifest")
+    s.set_defaults(fn=cmd_to_binary)
+
+    s = sub.add_parser("check", help="are a manifest and a binary the same payload?")
+    s.add_argument("manifest")
+    s.add_argument("binary")
+    s.add_argument("--base", type=lambda x: int(x, 16), default=None)
+    s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("show", help="what a manifest contains")
+    s.add_argument("manifest")
+    s.set_defaults(fn=cmd_show)
+
+    a = p.parse_args()
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# cms-rw -- the primitive driver `cms-mem.sh` calls, built on `cms-mem.c` and nothing else.
+#
+# `cms-mem.sh` reads and writes CMS memory over a connection and does not issue the `CPUID`
+# itself: it hands each operation to a driver, which is this. The driver exists because the
+# interesting part is not the instruction but the two claims that go with every word -- what the
+# cell holds now, and what its +8 and +12 neighbors hold -- and somewhere has to turn those into
+# an exit status. That somewhere is one file so the rest of the catalog has one coupling.
+#
+#   cms-rw <part> run vget <A> <probe> <expect> <at+8> <at+12>
+#   cms-rw <part> run vput <A> <word> <current> <at+8> <at+12>
+#   cms-rw <part> batch1 <ops-file>     every op in ONE connection
+#   cms-rw <part> batch  <ops-file>     one connection per op
+#   cms-rw <part> doctor                what this driver can see of the part
+#   cms-rw <part> up | down             refused; see below
+#
+# AN OPS FILE IS ONE `vget` OR `vput` LINE PER ROW, with the arguments above and `#` comments
+# ignored. It is this driver's own format, because `cms-mem.sh` passes the file through untouched.
+#
+# THE TRANSPORT IS YOURS AND IT IS ONE VARIABLE. `CMSRW_RUN` is a command that runs a shell
+# command on the part, and the default is no command at all -- the part is this machine, which is
+# the case when you have compiled `cms-mem` on it and are logged in there:
+#
+#   CMSRW_RUN=''                       the part is this machine (default)
+#   CMSRW_RUN='ssh root@HOST'           a part over ssh, with HOST yours
+#   CMSRW_RUN='nsenter -t 1 -m -p'     whatever else reaches it
+#
+# `CMSRW_MEM` is where `cms-mem` lives on the part, default `./cms-mem`. `CMSRW_SUDO` prefixes it,
+# default `sudo`; set it empty if you are already root.
+#
+# THE MAP GEOMETRY TRAVELS IN TWO VARIABLES AND A WRONG PAIR IS CAUGHT RATHER THAN GUESSED.
+# `cms-mem.sh` exports `CMSRW_VFLOOR` and `CMSRW_VSTEP`, defaulting to the widened pair 0 and 4.
+# The boot plant in this release does NOT widen the map -- it leaves the shipped floor and a stride
+# of 16, because the payload route reaches 4-aligned cells another way -- so against a part armed
+# that way, pass the shipped pair:
+#
+#   CMSRW_VFLOOR=0x191e70 CMSRW_VSTEP=16 tools/cms-mem.sh read ...
+#
+# A pair that does not match the part is not a silent wrong answer: the leaf then names a different
+# cell, its +8 and +12 do not hold what the caller said, and that is `NOT CERTIFIED` and exit 3.
+# This is the same guard that catches a mistyped address, which is why the geometry needs no
+# separate probe.
+#
+# ARMING IS NOT A VERB THIS DRIVER HAS. `up` and `down` are refused rather than stubbed, because
+# the words that arm the primitive are planted before CMS runs and no program talking to a booted
+# part can put them there. The release composes and delivers that plant -- see the boot-time plant
+# in the tools chapter -- and the part comes up armed or it does not.
+#
+# Bash 3.2 and later, and nothing but the shell: every operation is one `cms-mem` invocation whose
+# output this parses. `--help` answers with no part and no transport.
+set -u
+
+ME=cms-rw
+MEM=${CMSRW_MEM:-./cms-mem}
+SUDO=${CMSRW_SUDO-sudo}
+FLOOR=${CMSRW_VFLOOR:-0}
+STEP=${CMSRW_VSTEP:-4}
+
+die () { echo "$ME: $*" >&2; exit 2; }
+usage () { sed -n '2,/^[^#]/p' "$0" | sed '/^[^#]/d; s/^# \{0,1\}//; s/^#$//'; exit "${1:-2}"; }
+
+case ${1:-} in -h|--help|help|'') usage 0 ;; esac
+PART=$1; shift
+[ $# -ge 1 ] || usage
+
+# One `cms-mem` call on the part. The transport is a command PREFIX rather than a format string, so
+# a reader who needs quoting of their own supplies it and nothing here has to guess at it.
+mem () {
+    # THE PATH IS PASSED THROUGH AS GIVEN. An earlier form split it and ran the basename, which
+    # `sudo` then looked for on PATH and did not find -- so every operation reported the part
+    # unarmed when the only thing missing was a `./`. `CMSRW_MEM` is a path on the part, absolute
+    # or relative to wherever the transport lands, and nothing here rewrites it.
+    # STDIN IS CLOSED TO THE TRANSPORT, and a batch is why. An `ssh` with stdin open reads it, so
+    # the first operation of an ops file swallowed the rest of the file and the run reported
+    # `1 ops, 0 failed` for a two-line list -- a batch that silently does part of its work, which
+    # for a plant is the worst shape of wrong. `cms-mem.sh` closes it on its own driver call for
+    # the same reason.
+    if [ -n "${CMSRW_RUN:-}" ]; then
+        # shellcheck disable=SC2086
+        $CMSRW_RUN "$SUDO $MEM $*" </dev/null 2>&1
+    else
+        # shellcheck disable=SC2086
+        $SUDO $MEM "$@" </dev/null 2>&1
+    fi
+}
+
+hexeq () { [ "$((16#${1#0x}))" -eq "$((16#${2#0x}))" ]; }
+# Bare hex, lower case, no `0x`: the form a generator reading these lines matches on.
+bare () { printf '%08x' "$((16#${1#0x}))"; }
+
+# WHICH DISPATCHER REACHES THIS ADDRESS. The vendor one names `floor + stride*index`, so at the
+# shipped stride of 16 it names one address in four and a payload laid down 4 bytes apart is three
+# quarters out of its reach -- 69 of a 274-word engine, measured. The extended one names any
+# 4-aligned address, at the cost of moving a dispatcher base per call. So the cheap route is used
+# where it works and the other only where it must, which keeps a base move off three quarters of
+# the calls that do not need one.
+route () {              # route <A>; echoes the flag cms-mem needs for this address, or nothing
+    local a=$(( ${1} )) f=$(( FLOOR )) st=$(( STEP ))
+    if [ $(( (a - f) % st )) -ne 0 ]; then printf -- '--via-ext'; fi
+}
+
+# EVERY OPERATION IS ONE STORE, BECAUSE UNDER THE WRITE PATCH THERE IS NO READ. The quarter that
+# would have loaded EBX stores it instead, so a call hands the cell a word and returns what the
+# cell held BEFORE it landed -- which is the read, and it is why a read has to say what it expects
+# to find. `vget` stores the caller's probe, so passing the word the cell already holds is a call
+# that changes nothing; `vput` stores the new word and returns the old one to check the claim.
+# THE VERDICT IS DECIDED FROM THE READBACK AND THE CALLER'S CLAIMS, and nothing in here touches
+# the part -- which is what lets the single-op route and the batch route share it rather than
+# growing two copies that drift.
+#
+# THE LINE FORMAT IS AN INTERFACE AND NOT A PRESENTATION. `cms-mem.sh` decides its exit status from
+# `TRIPLE OK`, `content disagrees`, `NOT CERTIFIED`, `OK:` and `REFUSED`; a generator reading a
+# batch takes the content from `<verb> <address> = <word>` with both bare hex, and keys a failed
+# verification on `BUT THE EXPECTED WORD WAS` and a failed plant on `REFUSED` or `FAILED`. All of
+# those appear below, which is why the wording is fixed rather than friendly. The addresses print
+# with no `0x` for the same reason, and `get` being a tail of `vget` means one line serves a reader
+# looking for either.
+#
+# THE AIM GUARD DECIDES FIRST AND IT IS NOT ABOUT THE TARGET. If +8 and +12 do not hold what the
+# caller said, the arithmetic named some other line, so what came back is a word from a cell nobody
+# asked about -- reporting it as a content mismatch would be a wrong answer about the right cell
+# instead of no answer about the wrong one. A caller that does not know the pair passes a zero for
+# each and reads them out of this line.
+verdict () {            # verdict <verb> <A> <store> <expect> <g8> <g12> <got> <p8> <p12>
+    local verb=$1 a=$2 store=$3 expect=$4 g8=$5 g12=$6 got=$7 p8=$8 p12=$9
+
+    # A ZERO IS "I DO NOT KNOW THIS ONE", AND IT IS PER QUARTER. The convention a caller is given
+    # is to pass a zero for a neighbor it cannot name and read the real value out of the failure
+    # line -- and a caller walking a region outward knows one neighbor before the other, so the
+    # two arrive separately. Treating a zero pair as unknown but a half-zero pair as a claim failed
+    # exactly those calls: a 274-word region converged to 273 cells and stopped, the last one
+    # refused for a `+12` its caller had not learned yet. The cost of the convention is that a
+    # neighbor which genuinely holds zero cannot be checked, which is the price of a sentinel and
+    # is why the known side is still checked when the other is blank.
+    if ! hexeq "$g8" 0x0 && ! hexeq "$p8" "$g8"; then
+        echo "$verb $(bare "$a") NOT CERTIFIED after 1 attempt -- +8 read $(bare "$p8") against $(bare "$g8"): either the leaf named another line (floor $FLOOR stride $STEP) or that neighbor does not hold the word claimed for it"
+        return 3
+    fi
+    if ! hexeq "$g12" 0x0 && ! hexeq "$p12" "$g12"; then
+        echo "$verb $(bare "$a") NOT CERTIFIED after 1 attempt -- +12 read $(bare "$p12") against $(bare "$g12"): either the leaf named another line (floor $FLOOR stride $STEP) or that neighbor does not hold the word claimed for it"
+        return 3
+    fi
+    if hexeq "$got" "$expect"; then
+        if [ "$verb" = vget ]; then
+            echo "$verb $(bare "$a") = $(bare "$got")  TRIPLE OK, guard $(bare "$p8")/$(bare "$p12")"
+        else
+            echo "$verb $(bare "$a") OK: stored $(bare "$store") over $(bare "$got"), guard $(bare "$p8")/$(bare "$p12")"
+        fi
+        return 0
+    fi
+    if [ "$verb" = vget ]; then
+        echo "$verb $(bare "$a") = $(bare "$got")  content disagrees, BUT THE EXPECTED WORD WAS $(bare "$expect")"
+        return 1
+    fi
+    if [ "$verb" != vput ]; then
+        # AN UNMAPPED VERB FALLS THROUGH TO THE WRITE WORDING. `runfile` maps `get` and `put` to
+        # `vget`/`vput` and nothing else, so any other spelling in an ops file -- a typo, a verb a
+        # later version adds -- arrives here unchanged, falls past the `vget` test above and prints
+        # "IS NOW STORED THERE" over a row whose disposition this tool does not know. What the
+        # transport did with the row is not something a readback line can say, so this names the
+        # verb and claims nothing about the cell.
+        echo "$verb $(bare "$a") NOT A VERB THIS TOOL MAPS: an ops file carries \`get\` or \`put\` and \`run\` takes \`vget\` or \`vput\`; what the transport did with this row is not in the readback"
+        return 1
+    fi
+    # A WRITE WHOSE CLAIM WAS WRONG HAS ALREADY HAPPENED, because the primitive stores before it
+    # checks -- so this says what the cell held and what is in it now, which is what putting it back
+    # needs.
+    echo "$verb $(bare "$a") REFUSED: claimed $(bare "$expect"), cell held $(bare "$got") -- $(bare "$store") IS NOW STORED THERE; write $(bare "$got") back with $(bare "$store") as the claim"
+    return 1
+}
+
+# EVERY OPERATION IS ONE STORE, BECAUSE UNDER THE WRITE PATCH THERE IS NO READ. The quarter that
+# would have loaded EBX stores it instead, so a call hands the cell a word and returns what the
+# cell held BEFORE it landed -- which is the read, and it is why a read has to say what it expects
+# to find. A `get` stores the caller's probe, so passing the word the cell already holds is a call
+# that changes nothing; a `put` stores the new word and returns the old one to check the claim.
+op () {                 # op vget|vput <A> <store> <expect> <g8> <g12>
+    local verb=$1 a=$2 store=$3 expect=$4 g8=$5 g12=$6 out line got p8 p12
+    word_arg "$a" "the address"
+    word_arg "$store" "the word to store"
+    # FIVE OF FIVE, AND THE LAST THREE NEVER REACH THE TRANSPORT. `$expect`, `$g8` and `$g12` are
+    # only ever compared -- but the comparison is `$((16#...))` inside `hexeq` and `bare`, so a
+    # field that is not a word there is a shell arithmetic error on stderr instead of a verdict.
+    # Measured with a stand-in `cms-mem`: an expect column of `$(touch FILE)` printed
+    # `16#: invalid integer constant`, exited 1, created no file and printed NO verdict line at
+    # all, so the stream said nothing about a row whose write had already landed.
+    word_arg "$expect" "the expected word"
+    word_arg "$g8" "the +8 guard word"
+    word_arg "$g12" "the +12 guard word"
+
+    out=$(mem "$a" --write "$store" --floor "$FLOOR" --stride "$STEP" $(route "$a"))
+    line=$(printf '%s\n' "$out" | grep -m1 readback)
+    if [ -z "$line" ]; then
+        printf '%s\n' "$out" >&2
+        echo "$verb $(bare "$a") FAILED -- no readback line; is cms-mem built on the part and is it armed?"
+        return 4
+    fi
+    got=0x$(printf '%s\n' "$line" | sed -n 's/.*readback \([0-9a-f]*\).*/\1/p')
+    p8=0x$(printf '%s\n' "$line" | sed -n 's/.*+8 \([0-9a-f]*\).*/\1/p')
+    p12=0x$(printf '%s\n' "$line" | sed -n 's/.*+12 \([0-9a-f]*\).*/\1/p')
+    verdict "$verb" "$a" "$store" "$expect" "$g8" "$g12" "$got" "$p8" "$p12"
+}
+
+# ONE CONNECTION FOR THE WHOLE FILE, which is what `batch1` means and what makes a payload-sized
+# list usable. The first form of this ran one transport call PER OP: a 274-word plant and the probe
+# that precedes it came to about 550 round trips, and at a second each that is nine minutes
+# for work the part does in seconds. So the file is sent once, a loop on the part calls `cms-mem`
+# for each line, and the verdicts are decided HERE from the collected readbacks -- the guard
+# arithmetic stays on this side, where the caller's claims are.
+remote_batch () {       # remote_batch <ops-file>; echoes cms-mem's output for every line
+    # THE ROUTE IS CHOSEN HERE AND TRAVELS WITH THE LINE, because the part-side loop is a shell
+    # `read` and the arithmetic that picks a dispatcher belongs where the map is known. Each line
+    # is reduced to the three things the remote call needs.
+    # THE FIELDS ARRIVE CHECKED: `runfile` runs `ops_guard` over the whole file before it calls
+    # this, and the guard cannot move in here -- a `die` inside the command substitution that
+    # collects this output exits that subshell and leaves the caller to print a tally. The comment
+    # above `word_arg` carries the measurement.
+    local f=$1 script plan verb a b c d e rest
+    plan=$(while read -r verb a b c d e rest; do
+               case ${verb:-} in ''|'#'*) continue ;; esac
+               printf '%s %s %s\n' "$a" "$b" "$(route "$a")"
+           done < "$f")
+    script="while read -r a b x; do
+        echo \"--op \$a\"   # release-allow: flag-contract -- the per-op record marker, not an option
+        $SUDO $MEM \"\$a\" --write \"\$b\" --floor $FLOOR --stride $STEP \$x 2>&1
+    done"
+    if [ -n "${CMSRW_RUN:-}" ]; then
+        # shellcheck disable=SC2086
+        printf '%s\n' "$plan" | $CMSRW_RUN "$script" 2>&1
+    else
+        printf '%s\n' "$plan" | bash -c "$script" 2>&1
+    fi
+}
+
+# ONE CONNECTION PER OP, which is what `batch` means and what `batch1` cannot give: each line's
+# verdict has left the part before the next operation is attempted, so a run that stops names the
+# op it stopped on. `batch1` sends the whole file down one transport call and decides every verdict
+# after the collected output comes back, which costs a round trip per op here and buys the
+# localization there. MEASURED with a logging transport and a stand-in `cms-mem` on a four-op file: `batch1` and `batch` each made ONE transport call and printed byte-identical
+# output, because both verbs called `runfile`. They had been two names for one route since the
+# `seq` rename, and the comment below it described a property no loop implemented.
+#
+# IT CALLS `op`, THE SINGLE-OPERATION PATH, rather than carrying a second copy of the protocol.
+# The readback parse, the guard arithmetic and the exit status are `op`'s and `verdict`'s. That
+# keeps the two routes' verdicts together on every shape measured, which is not the same as their
+# being unable to differ: they DID differ on an ops file naming one address twice, where `runfile`
+# scored both operations against the first readback. That was `runfile`'s defect and is fixed
+# below, not a property of this route.
+# `mem` closes stdin to the transport, which is what keeps the `read` below from being swallowed.
+# A FIELD THAT IS NOT A WORD NEVER REACHES THE PART. `mem` builds the remote command by
+# concatenation -- `$CMSRW_RUN "$SUDO $MEM $*"` -- so a shell on the part re-parses every argument,
+# and the normal `CMSRW_RUN` is `ssh root@HOST`. `remote_batch` sends its fields down stdin as DATA
+# and quotes them in the remote loop, so `batch1` never had this shape; routing an ops file through
+# `op` gave every column of it to that shell. Measured: a store column reading
+# `0x00101228;>/path/MARKER` created that file under `batch` and not under `batch1`, with both
+# printing `TRIPLE OK` and exit 0, so the verdict stream hides it. `cms-mem.sh`'s own `hex` guard
+# does not close it -- its glob `0x[0-9a-fA-F]*` accepts a trailing separator, and it runs on
+# `read` and `write` only.
+#
+# NO OPS-FILE COLUMN REACHES THE ONE UNQUOTED EXPANSION OF THE REMOTE LOOP. The shape tested was
+# that a column carrying whitespace splits in the remote `read -r a b x` and shifts later text into
+# `$x`, which the loop expands unquoted. Measured with a logging stand-in `cms-mem` and
+# `CMSRW_RUN='bash -c'`: an address column of `0x00101228;touch /path/MARKER` arrived at the part as
+# the single argument `0x00101228;touch`, and one of `0x1[$(touch /path/MARKER)]` arrived as the
+# single argument `0x1[$(touch`; neither created the file, under `batch1` or under `batch`. Two
+# properties rule the shape out. `read -r` splits the ops line on IFS before any column is placed in
+# the plan, so no plan column can hold whitespace; and the plan's third column is `route`'s own
+# output, which is `--via-ext` or nothing, so `$x` carries nothing a file supplied. The stand-in
+# logged its own argv on every call, which is where both single arguments above are read from.
+#
+# WHAT `batch1` DID WITH AN UNGUARDED COLUMN IS AN OPERATION THE FILE DID NOT NAME. On that same
+# address column the part was handed `0x00101228;touch --write MARKER --floor 0 --stride 4`: the
+# address carrying a separator, and the stored word taken from the ops file's SHIFTED third column.
+# The row therefore ran against a cell and a word nobody asked for, and the verdict line printed its
+# address and its stored word EMPTY, because `bare`'s `$((16#...))` failed on both.
+#
+# AND THE VERDICT OVER THAT ROW FOLLOWS WHAT THE PART RETURNS, so the exit status is no guard
+# either. The shift moves the EXPECTED word along with the rest: with a stand-in returning a
+# readback equal to it the run printed `vput  OK: stored  over 0f0f0f0f`, `batch: 1 ops, 0 failed`
+# and exited 0, and with a readback that differs the same row printed `REFUSED ... IS NOW STORED
+# THERE` and exited 1. Both are the same wrong operation and only the sentence over it changes,
+# which is why neither the wording nor the status can be read as the check.
+#
+# THE WHOLE FILE IS CHECKED BEFORE THE FIRST TRANSPORT CALL, which is why `ops_guard` runs in
+# `runfile` and `runfile_each` and not in `remote_batch`'s plan loop. `batch1` sends one connection
+# for the file, so a per-op refusal would land after the writes; and `runfile` reaches the plan
+# through `out=$(remote_batch "$f") || true`, where a `die` exits the command substitution and
+# nothing else. Measured on a reduction of that shape: the message reached stderr, the caller
+# printed its tally, and the script exited 0. A guard inside the plan loop is a message and not a
+# refusal.
+#
+# THE GUARD IS HERE AND ALSO IN `op`, because `run`'s single-operation path has carried the same
+# exposure from the start and a caller reaches it directly.
+word_arg () {           # word_arg <field> <what> [<where>]; a 32-bit hex word and nothing else
+    case $1 in
+      0x[0-9a-fA-F] | 0x[0-9a-fA-F][0-9a-fA-F] | 0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] \
+      | 0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] \
+      | 0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] \
+      | 0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] \
+      | 0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] \
+      | 0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) : ;;
+      *) die "${3:+$3: }$2 is '$1', which is not a 32-bit hex word -- every field this hands the part must be
+    0x followed by one to eight hex digits, because the transport re-parses it as a command" ;;
+    esac
+}
+
+# EVERY COLUMN OF EVERY LINE, BEFORE ANY TRANSPORT CALL IS MADE. A refusal names the file and the
+# line it is on, which is the difference between a 274-line plant that stops and one a reader has to
+# bisect. The line number counts physical lines, comments and blanks included, so it is the number
+# an editor shows.
+ops_guard () {          # ops_guard <ops-file>; dies on the first column that is not a word
+    local f=$1 ln=0 verb a b c d e _
+    while read -r verb a b c d e _; do
+        ln=$((ln+1))
+        case ${verb:-} in ''|'#'*) continue ;; esac
+        word_arg "$a" "the address" "$f line $ln"
+        word_arg "$b" "the word to store" "$f line $ln"
+        word_arg "$c" "the expected word" "$f line $ln"
+        # THE ZERO IS A DEFAULT HERE BECAUSE IT IS ONE IN `runfile`. A caller that cannot name a
+        # neighbor leaves the column off and reads the real value out of the failure line, which is
+        # the convention `verdict` documents, so an absent `+8` or `+12` is not a malformed field.
+        word_arg "${d:-0x0}" "the +8 guard word" "$f line $ln"
+        word_arg "${e:-0x0}" "the +12 guard word" "$f line $ln"
+    done < "$f"
+}
+
+runfile_each () {       # runfile_each <ops-file>; one transport call per op, in file order
+    local f=$1 n=0 bad=0 verb a b c d e _
+    ops_guard "$f"
+    while read -r verb a b c d e _; do
+        case ${verb:-} in ''|'#'*) continue ;; esac
+        case $verb in get) verb=vget ;; put) verb=vput ;; esac
+        n=$((n+1))
+        op "$verb" "$a" "$b" "$c" "${d:-0x0}" "${e:-0x0}" || bad=$((bad+1))
+    done < "$f"
+    echo "batch: $n ops, $bad failed"
+    [ "$bad" -eq 0 ]
+}
+
+runfile () {            # runfile <ops-file>; prints one line per op and a tally
+    local f=$1 n=0 bad=0 seen=0 procd= prev out line got p8 p12 probe
+    ops_guard "$f"
+    out=$(remote_batch "$f") || true
+    while read -r verb a b c d e _; do
+        case ${verb:-} in ''|'#'*) continue ;; esac
+        # `get`/`put` are the ops-file spellings and `vget`/`vput` the ones `cms-mem.sh` passes to
+        # `run`. Both reach the same operation; a file written by a generator uses the short pair.
+        case $verb in get) verb=vget ;; put) verb=vput ;; esac
+        n=$((n+1))
+        # EACH OCCURRENCE SCORES ITS OWN READBACK. A range address matches every block whose
+        # marker is this address, so `grep -m1` took the FIRST one and a file naming an address
+        # twice scored both operations against the first call. Measured on the probe-then-restore
+        # pair this tool documents: `batch1` reported `2 ops, 2 failed` where the per-op route
+        # reported `2 ops, 1 failed`, and the per-op route is the right one. `awk` counts the
+        # markers instead and takes the block belonging to this occurrence.
+        # THE COUNT IS PER ADDRESS, not per op. Counting every op instead asked awk for the
+        # fourth block of an address that has one, so three distinct addresses reported no
+        # readback at all. No associative array: the header claims Bash 3.2.
+        seen=1
+        for prev in ${procd:-}; do [ "$prev" = "$a" ] && seen=$((seen + 1)); done
+        procd="${procd:-} $a"
+        line=$(printf '%s\n' "$out" | awk -v want="--op $a" -v nth="$seen" '  # release-allow: flag-contract -- the per-op record marker, matched not passed
+            $0 == want { k++ ; if (k == nth) inblk = 1 ; else inblk = 0 ; next }
+            /^--op / { inblk = 0 }   # release-allow: flag-contract -- the same marker, as a range end
+            inblk && /readback/ && !done { print ; done = 1 }')
+        if [ -z "$line" ]; then
+            echo "$verb $(bare "$a") FAILED -- no readback for this op in the batch's output"
+            bad=$((bad+1)); continue
+        fi
+        got=0x$(printf '%s\n' "$line" | sed -n 's/.*readback \([0-9a-f]*\).*/\1/p')
+        p8=0x$(printf '%s\n' "$line" | sed -n 's/.*+8 \([0-9a-f]*\).*/\1/p')
+        p12=0x$(printf '%s\n' "$line" | sed -n 's/.*+12 \([0-9a-f]*\).*/\1/p')
+        verdict "$verb" "$a" "$b" "$c" "${d:-0x0}" "${e:-0x0}" "$got" "$p8" "$p12" || bad=$((bad+1))
+    done < "$f"
+    echo "batch: $n ops, $bad failed"
+    [ "$bad" -eq 0 ]
+}
+
+case $1 in
+  run)
+    shift
+    [ $# -ge 1 ] || die "run needs a verb"
+    V=$1; shift
+    case $V in
+      vget|vput) [ $# -eq 5 ] || die "$V needs <A> <store> <expect> <at+8> <at+12>" ;;
+      *) die "run takes vget or vput, not '$V'" ;;
+    esac
+    op "$V" "$@" ;;
+
+  batch1)
+    [ $# -eq 2 ] || die "batch1 needs an ops file"
+    [ -f "$2" ] || die "no such ops file: $2"
+    runfile "$2" ;;
+
+  batch)
+    # One connection per op is the slower route and the one to reach for when a hang has to name
+    # the op it stopped on: each line's output has left the part before the next is attempted.
+    [ $# -eq 2 ] || die "batch needs an ops file"
+    [ -f "$2" ] || die "no such ops file: $2"
+    runfile_each "$2" ;;
+
+  doctor)
+    echo "$ME: part '$PART', transport '${CMSRW_RUN:-this machine}', cms-mem at $MEM"
+    echo "$ME: map floor $FLOOR stride $STEP -- the shipped pair is 0x191e70 and 16, which is what"
+    echo "       the boot plant in this release leaves; cms-mem.sh defaults to 0 and 4"
+    out=$(mem --help 2>&1) || true
+    case $out in
+      *"usage: cms-mem"*) echo "$ME: cms-mem answers on the part" ;;
+      *) printf '%s\n' "$out" >&2
+         echo "$ME: cms-mem does NOT answer -- compile it there: cc -O1 -o cms-mem cms-mem.c"
+         exit 2 ;;
+    esac
+    echo "$ME: whether the primitive is armed is not a question this can ask without storing, so it"
+    echo "       is not asked here. Read a cell you know -- on CMS 4.5.2 the decode-table entry for"
+    echo "       an unplanted 0f 37 is 0x00101228 at A = 0x18e5d0 -- and pass it as its own claim:"
+    echo "       tools/cms-mem.sh read 0x18e5d0 0x00101228 0x00101228 0x00101228" ;;
+
+  up|down)
+    die "this driver has no '$1'. The words that arm the primitive are planted before CMS runs, so
+    no program talking to a booted part can install them: compose the plant offline, deliver it
+    into the exposed reservation, aim a warm reset at it, and the part comes up armed. The map is
+    not widened on that route and needs no 'down'." ;;
+
+  *) die "unknown verb '$1' -- one of run, batch1, batch, doctor, up, down" ;;
+esac

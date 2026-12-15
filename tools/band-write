@@ -1,0 +1,224 @@
+#!/usr/bin/env python
+"""band-write -- store a manifest of words into the exposed CMS reservation.
+
+    python band-write plan   blocks.manifest
+    python band-write commit blocks.manifest
+    python band-write read   0x052950 --count 4
+
+The boot-time plant that arms the `CPUID` read/write primitive is a list of (address, word)
+pairs: `cms-plant blocks` composes it and writes nothing, and the range those addresses live in
+is CMS's own reservation, which `tom-shrink --expose FIELD --hold` turns into ordinary guest
+DRAM. This is the step between the two. It takes the manifest, translates each native address
+into the physical address the exposed band answers at, and stores the word there.
+
+ADDRESSES IN THE MANIFEST ARE NATIVE AND MEMORY IS PHYSICAL. The loader's region begins at the
+boundary plus 1 MiB -- `0x3e900000` at a Blue Coat SG210's shipped geometry -- so the physical
+address is that base plus the native one, which is the same arithmetic that puts the resume
+descriptor's `0x400` at `0x3e900400`. A part whose installed DRAM differs has a different base:
+read it off `0x4a` with `tom-shrink` and pass `--base`.
+
+MMAP, NOT write(). A kernel built with CONFIG_STRICT_DEVMEM refuses a write() to `/dev/mem` and
+answers the mapping, and the plant's own words have to reach DRAM rather than sit in a cache
+line, so the device is opened with O_SYNC where the platform has it.
+
+EVERY WRITE PRINTS WHAT IT REPLACED AND READS ITSELF BACK. `plan` writes nothing at all, so the
+destructive command is the one you have to type; a word that does not read back is a failure
+named on the spot rather than a plant discovered wrong after a reset. The band reads all-ones
+while the reservation is hidden, which is what a run with no `--hold` in front of it looks like,
+and that is refused rather than written over.
+
+Python 2.6 and later, which is what a Debian guest of that era carries. It needs root for
+`/dev/mem` and it writes nothing outside the addresses the manifest names.
+"""
+import mmap
+import os
+import re
+import struct
+import sys
+
+BASE = 0x3e900000               # the loader's region at an SG210's shipped geometry
+MEM = "/dev/mem"
+HEX = re.compile(r"^(?:0x)?([0-9a-fA-F]{1,8})$")
+# A DATA ROW OPENS WITH AN 0x-PREFIXED ADDRESS AND CARRIES BARE WORDS AFTER IT. The generator's
+# own output holds a block summary table as well -- `block 1   0x057270  patches the trampoline
+# ...` -- and a looser rule read that as address 1 holding the word 0x057270. These two patterns
+# are what separate the words to store from the prose around them.
+ROW_ADDR = re.compile(r"^0x([0-9a-fA-F]{4,8})$")
+ROW_WORD = re.compile(r"^([0-9a-fA-F]{8})$")
+
+
+class BandError(Exception):
+    pass
+
+
+def _span(off, n):
+    return mmap.PAGESIZE * (((off + n - 1) // mmap.PAGESIZE) + 1)
+
+
+def _map(path, addr, n, write):
+    """A mapping of the page `addr` sits in, and the offset of `addr` inside it."""
+    flags = os.O_RDWR if write else os.O_RDONLY
+    if hasattr(os, "O_SYNC"):
+        flags |= os.O_SYNC
+    fd = os.open(path, flags)
+    try:
+        page = addr - (addr % mmap.PAGESIZE)
+        off = addr - page
+        prot = mmap.PROT_READ | (mmap.PROT_WRITE if write else 0)
+        m = mmap.mmap(fd, _span(off, n), mmap.MAP_SHARED, prot, offset=page)
+    finally:
+        os.close(fd)
+    return m, off
+
+
+def read_words(path, addr, count):
+    m, off = _map(path, addr, 4 * count, False)
+    try:
+        return list(struct.unpack("<%dI" % count, m[off:off + 4 * count]))
+    finally:
+        m.close()
+
+
+def write_word(path, addr, value):
+    m, off = _map(path, addr, 4, True)
+    try:
+        m[off:off + 4] = struct.pack("<I", value)
+        # THE FLUSH IS BEST-EFFORT AND THE READ-BACK IS THE CHECK. `msync` on a `/dev/mem`
+        # mapping answers EINVAL on a 2.6 kernel -- `mmap.error: [Errno 22] Invalid argument`
+        # from Python 2.6 after the store had already landed -- so a raise here would abandon a
+        # plant that was going in correctly. The device is opened with O_SYNC and the word is
+        # read back through the same mapping below, which is what says the store took.
+        try:
+            m.flush()
+        except (EnvironmentError, ValueError, mmap.error):
+            pass
+        return struct.unpack("<I", m[off:off + 4])[0]
+    finally:
+        m.close()
+
+
+def parse(path):
+    """([(lineno, native address, word, note)], lines passed over) from a manifest.
+
+    THE FILE IS A REPORT WITH THE WORDS IN IT, not a bare table. `cms-plant blocks` writes a
+    block summary, the transfers each block spends, and then the rows that matter -- `ADDRESS W0
+    W1`, the two 32-bit words of one 128-bit bundle, low word first, for ADDRESS and ADDRESS+4.
+    Only a row opening with an 0x-prefixed address and carrying bare 8-digit words is read; a
+    summary row like `block 1   0x057270  patches the trampoline` is passed over, and an earlier
+    rule that dropped a leading label read that one as address 1 holding word 0x057270.
+
+    HOW MANY LINES WERE PASSED OVER IS RETURNED AND PRINTED, because a pattern that silently
+    matches less is how a plant goes in short, and a short plant is a warm reset into whatever
+    happens to be at the resume address.
+    """
+    rows, skipped = [], 0
+    for n, line in enumerate(open(path), 1):
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        toks = body.split()
+        m = ROW_ADDR.match(toks[0])
+        words = []
+        for t in toks[1:]:
+            if ROW_WORD.match(t):
+                words.append(t)
+            else:
+                break
+        if m is None or not words:
+            skipped += 1
+            continue
+        addr = int(m.group(1), 16)
+        note = " ".join(toks[1 + len(words):])
+        for i, w in enumerate(words):
+            rows.append((n, addr + 4 * i, int(w, 16), note if i == 0 else ""))
+    if not rows:
+        raise BandError("%s holds no row of an 0x address followed by 8-digit word(s)" % path)
+    return rows, skipped
+
+
+def hidden(befores):
+    """Is the reservation still hidden? Every word all-ones is its answer while it is."""
+    return befores and all(w == 0xffffffff for w in befores)
+
+
+def run(cmd, path, base, mem, count):
+    if cmd == "read":
+        addr = int(HEX.match(path).group(1), 16) if HEX.match(path) else None
+        if addr is None:
+            raise BandError("read takes a native address, e.g. 0x052950")
+        got = read_words(mem, base + addr, count)
+        for i, w in enumerate(got):
+            print("  %06x  %08x   (physical %08x)"
+                  % (addr + 4 * i, w, base + addr + 4 * i))
+        if hidden(got):
+            print("every word reads all-ones, which is the reserved range's answer while it is")
+            print("hidden: run `tom-shrink --expose FIELD --hold` first")
+        return 0
+
+    rows, skipped = parse(path)
+    lo = min(a for _, a, _, _ in rows)
+    hi = max(a for _, a, _, _ in rows)
+    print("%s: %d word(s) over %d line(s), native %06x..%06x -> physical %08x..%08x"
+          % (os.path.basename(path), len(rows), len(set(n for n, _, _, _ in rows)),
+             lo, hi, base + lo, base + hi))
+    print("  %d line(s) carry no address-and-word row and were passed over" % skipped)
+    befores = [read_words(mem, base + a, 1)[0] for _, a, _, _ in rows]
+    if hidden(befores):
+        raise BandError("every address in the manifest reads all-ones, which is the reserved "
+                        "range's answer while it is hidden. `tom-shrink --expose FIELD --hold` "
+                        "exposes it; nothing was written")
+    for (n, a, w, note), was in zip(rows, befores):
+        print("  %06x  %08x -> %08x  %s" % (a, was, w, note))
+    if cmd == "plan":
+        print("nothing written. `commit` stores these words and reads each one back")
+        return 0
+
+    bad = []
+    for (n, a, w, note), was in zip(rows, befores):
+        got = write_word(mem, base + a, w)
+        if got != w:
+            bad.append("  %06x took %08x where %08x was stored" % (a, got, w))
+    if bad:
+        print("WROTE AND DID NOT READ BACK:")
+        for b in bad:
+            print(b)
+        raise BandError("%d of %d word(s) did not read back. The plant is incomplete and a warm "
+                        "reset over it sends the loader into whatever is there: clear the resume "
+                        "descriptor before resetting" % (len(bad), len(rows)))
+    print("%d word(s) stored and read back. The plant takes effect on the next warm reset, and"
+          % len(rows))
+    print("the reservation returns to its shipped size on that boot")
+    return 0
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog="band-write",
+        description="Store a manifest of words into the exposed CMS reservation.",
+        epilog="`plan` writes nothing. The band has to be exposed first, which "
+               "`tom-shrink --expose FIELD --hold` does.")
+    ap.add_argument("cmd", choices=("plan", "commit", "read"),
+                    help="plan reads and prints; commit stores; read dumps words")
+    ap.add_argument("target", metavar="MANIFEST|ADDR",
+                    help="the manifest to plant, or a native address for `read`")
+    ap.add_argument("--base", metavar="ADDR", default="0x%x" % BASE,
+                    help="the loader's region base; the default %s is one appliance's shipped "
+                         "geometry" % ("0x%08x" % BASE))
+    ap.add_argument("--count", type=int, default=4, metavar="N",
+                    help="words for `read`; the default is 4")
+    ap.add_argument("--mem", default=MEM, metavar="DEV",
+                    help="the physical-memory device")
+    a = ap.parse_args(argv)
+    try:
+        return run(a.cmd, a.target, int(a.base, 0), a.mem, a.count)
+    except BandError as e:
+        sys.stderr.write("band-write: %s\n" % e)
+        return 1
+    except (IOError, OSError) as e:
+        sys.stderr.write("band-write: %s: %s\n" % (a.mem, e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

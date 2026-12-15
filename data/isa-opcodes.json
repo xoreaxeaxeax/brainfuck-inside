@@ -1,0 +1,7251 @@
+{
+ "000": {
+  "base": "000",
+  "bin": "000000000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 155
+   },
+   "LSU": {
+    "count": 27
+   }
+  },
+  "status": "used",
+  "total": 182
+ },
+ "001": {
+  "base": "000",
+  "bin": "000000001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "002": {
+  "base": "000",
+  "bin": "000000010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "003": {
+  "base": "000",
+  "bin": "000000011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "004": {
+  "base": "000",
+  "bin": "000000100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "005": {
+  "base": "000",
+  "bin": "000000101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "006": {
+  "base": "000",
+  "bin": "000000110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "007": {
+  "base": "000",
+  "bin": "000000111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "008": {
+  "base": "001",
+  "bin": "000001000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 12,
+    "name": "addk"
+   },
+   "ALU1": {
+    "count": 36,
+    "hardware": true,
+    "name": "addk"
+   },
+   "LSU": {
+    "count": 75,
+    "name": "probe_x86"
+   }
+  },
+  "status": "used",
+  "total": 123
+ },
+ "009": {
+  "base": "001",
+  "bin": "000001001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 20,
+    "name": "addk"
+   },
+   "ALU1": {
+    "count": 39,
+    "name": "addk"
+   }
+  },
+  "status": "used",
+  "total": 59
+ },
+ "00a": {
+  "base": "001",
+  "bin": "000001010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "name": "addk"
+   },
+   "ALU1": {
+    "count": 23,
+    "name": "addk"
+   }
+  },
+  "status": "used",
+  "total": 26
+ },
+ "00b": {
+  "base": "001",
+  "bin": "000001011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "name": "addk"
+   },
+   "ALU1": {
+    "count": 4,
+    "name": "addk"
+   }
+  },
+  "status": "used",
+  "total": 7
+ },
+ "00c": {
+  "base": "001",
+  "bin": "000001100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "00d": {
+  "base": "001",
+  "bin": "000001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "00e": {
+  "base": "001",
+  "bin": "000001110",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 1
+   },
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "00f": {
+  "base": "001",
+  "bin": "000001111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 24
+   },
+   "ALU1": {
+    "count": 31
+   }
+  },
+  "status": "used",
+  "total": 55
+ },
+ "010": {
+  "base": "002",
+  "bin": "000010000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   },
+   "LSU": {
+    "count": 81,
+    "hardware": true,
+    "name": "xlate_x86"
+   }
+  },
+  "status": "used",
+  "total": 83
+ },
+ "011": {
+  "base": "002",
+  "bin": "000010001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "012": {
+  "base": "002",
+  "bin": "000010010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 23
+   },
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 26
+ },
+ "013": {
+  "base": "002",
+  "bin": "000010011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "014": {
+  "base": "002",
+  "bin": "000010100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 5
+   }
+  },
+  "status": "used",
+  "total": 5
+ },
+ "015": {
+  "base": "002",
+  "bin": "000010101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "016": {
+  "base": "002",
+  "bin": "000010110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "017": {
+  "base": "002",
+  "bin": "000010111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "018": {
+  "base": "003",
+  "bin": "000011000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   },
+   "LSU": {
+    "count": 8,
+    "name": "probe_x86_2"
+   }
+  },
+  "status": "used",
+  "total": 10
+ },
+ "019": {
+  "base": "003",
+  "bin": "000011001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "01a": {
+  "base": "003",
+  "bin": "000011010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 9
+   },
+   "ALU1": {
+    "count": 11
+   }
+  },
+  "status": "used",
+  "total": 20
+ },
+ "01b": {
+  "base": "003",
+  "bin": "000011011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1
+   },
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 4
+ },
+ "01c": {
+  "base": "003",
+  "bin": "000011100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 6
+   }
+  },
+  "status": "used",
+  "total": 6
+ },
+ "01d": {
+  "base": "003",
+  "bin": "000011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "01e": {
+  "base": "003",
+  "bin": "000011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "01f": {
+  "base": "003",
+  "bin": "000011111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "020": {
+  "base": "004",
+  "bin": "000100000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 353
+   },
+   "ALU1": {
+    "count": 219
+   }
+  },
+  "status": "used",
+  "total": 572
+ },
+ "021": {
+  "base": "004",
+  "bin": "000100001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 13,
+    "name": "cmpacc_f1"
+   },
+   "ALU1": {
+    "count": 5,
+    "name": "cmpacc_f1"
+   },
+   "LSU": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 19
+ },
+ "022": {
+  "base": "004",
+  "bin": "000100010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "023": {
+  "base": "004",
+  "bin": "000100011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 120,
+    "name": "cmpacci"
+   },
+   "ALU1": {
+    "count": 68,
+    "name": "cmpacci"
+   }
+  },
+  "status": "used",
+  "total": 188
+ },
+ "024": {
+  "base": "004",
+  "bin": "000100100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 83
+   }
+  },
+  "status": "used",
+  "total": 83
+ },
+ "025": {
+  "base": "004",
+  "bin": "000100101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "026": {
+  "base": "004",
+  "bin": "000100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "027": {
+  "base": "004",
+  "bin": "000100111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "028": {
+  "base": "005",
+  "bin": "000101000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 360
+   },
+   "ALU1": {
+    "count": 371
+   }
+  },
+  "status": "used",
+  "total": 731
+ },
+ "029": {
+  "base": "005",
+  "bin": "000101001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "02a": {
+  "base": "005",
+  "bin": "000101010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "02b": {
+  "base": "005",
+  "bin": "000101011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 62
+   },
+   "ALU1": {
+    "count": 25
+   }
+  },
+  "status": "used",
+  "total": 87
+ },
+ "02c": {
+  "base": "005",
+  "bin": "000101100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 252
+   }
+  },
+  "status": "used",
+  "total": 252
+ },
+ "02d": {
+  "base": "005",
+  "bin": "000101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "02e": {
+  "base": "005",
+  "bin": "000101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "02f": {
+  "base": "005",
+  "bin": "000101111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "030": {
+  "base": "006",
+  "bin": "000110000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 368
+   },
+   "ALU1": {
+    "count": 248
+   }
+  },
+  "status": "used",
+  "total": 616
+ },
+ "031": {
+  "base": "006",
+  "bin": "000110001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "032": {
+  "base": "006",
+  "bin": "000110010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "033": {
+  "base": "006",
+  "bin": "000110011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   },
+   "ALU1": {
+    "count": 4
+   }
+  },
+  "status": "used",
+  "total": 6
+ },
+ "034": {
+  "base": "006",
+  "bin": "000110100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "035": {
+  "base": "006",
+  "bin": "000110101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "036": {
+  "base": "006",
+  "bin": "000110110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "037": {
+  "base": "006",
+  "bin": "000110111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "038": {
+  "base": "007",
+  "bin": "000111000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 49
+   },
+   "ALU1": {
+    "count": 59
+   }
+  },
+  "status": "used",
+  "total": 108
+ },
+ "039": {
+  "base": "007",
+  "bin": "000111001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "03a": {
+  "base": "007",
+  "bin": "000111010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 8
+   },
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "03b": {
+  "base": "007",
+  "bin": "000111011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 18
+   },
+   "ALU1": {
+    "count": 17
+   },
+   "LSU": {
+    "count": 11918,
+    "name": "nop.lsu"
+   }
+  },
+  "status": "used",
+  "total": 11953
+ },
+ "03c": {
+  "base": "007",
+  "bin": "000111100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "03d": {
+  "base": "007",
+  "bin": "000111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "03e": {
+  "base": "007",
+  "bin": "000111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "03f": {
+  "base": "007",
+  "bin": "000111111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "040": {
+  "base": "010",
+  "bin": "001000000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 16
+   },
+   "LSU": {
+    "count": 827,
+    "hardware": true,
+    "name": "ld_2"
+   }
+  },
+  "status": "used",
+  "total": 843
+ },
+ "041": {
+  "base": "010",
+  "bin": "001000001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "042": {
+  "base": "010",
+  "bin": "001000010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "043": {
+  "base": "010",
+  "bin": "001000011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 21
+   },
+   "ALU1": {
+    "count": 3
+   },
+   "LSU": {
+    "count": 553,
+    "name": "ldi_2"
+   }
+  },
+  "status": "used",
+  "total": 577
+ },
+ "044": {
+  "base": "010",
+  "bin": "001000100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   },
+   "LSU": {
+    "count": 9946,
+    "hardware": true,
+    "name": "st"
+   }
+  },
+  "status": "used",
+  "total": 9947
+ },
+ "045": {
+  "base": "010",
+  "bin": "001000101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 14
+   }
+  },
+  "status": "used",
+  "total": 14
+ },
+ "046": {
+  "base": "010",
+  "bin": "001000110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 98
+   }
+  },
+  "status": "used",
+  "total": 98
+ },
+ "047": {
+  "base": "010",
+  "bin": "001000111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 2411,
+    "name": "sti"
+   }
+  },
+  "status": "used",
+  "total": 2411
+ },
+ "048": {
+  "base": "011",
+  "bin": "001001000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 380,
+    "name": "scaled_index2"
+   }
+  },
+  "status": "used",
+  "total": 380
+ },
+ "049": {
+  "base": "011",
+  "bin": "001001001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "04a": {
+  "base": "011",
+  "bin": "001001010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "04b": {
+  "base": "011",
+  "bin": "001001011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 4
+   }
+  },
+  "status": "used",
+  "total": 4
+ },
+ "04c": {
+  "base": "011",
+  "bin": "001001100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "04d": {
+  "base": "011",
+  "bin": "001001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "04e": {
+  "base": "011",
+  "bin": "001001110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "04f": {
+  "base": "011",
+  "bin": "001001111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "050": {
+  "base": "012",
+  "bin": "001010000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 1036,
+    "name": "scaled_index"
+   },
+   "LSU": {
+    "count": 14916,
+    "hardware": true,
+    "name": "ld"
+   }
+  },
+  "status": "used",
+  "total": 15952
+ },
+ "051": {
+  "base": "012",
+  "bin": "001010001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 16
+   }
+  },
+  "status": "used",
+  "total": 16
+ },
+ "052": {
+  "base": "012",
+  "bin": "001010010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 117
+   }
+  },
+  "status": "used",
+  "total": 117
+ },
+ "053": {
+  "base": "012",
+  "bin": "001010011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 18,
+    "name": "scaled_indexi"
+   },
+   "LSU": {
+    "count": 3331,
+    "name": "ldi"
+   }
+  },
+  "status": "used",
+  "total": 3349
+ },
+ "054": {
+  "base": "012",
+  "bin": "001010100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   },
+   "LSU": {
+    "count": 228,
+    "name": "st_2"
+   }
+  },
+  "status": "used",
+  "total": 229
+ },
+ "055": {
+  "base": "012",
+  "bin": "001010101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "056": {
+  "base": "012",
+  "bin": "001010110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "057": {
+  "base": "012",
+  "bin": "001010111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "058": {
+  "base": "013",
+  "bin": "001011000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 511,
+    "name": "scaled_index8"
+   },
+   "LSU": {
+    "count": 315,
+    "name": "ld_hi"
+   }
+  },
+  "status": "used",
+  "total": 826
+ },
+ "059": {
+  "base": "013",
+  "bin": "001011001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "05a": {
+  "base": "013",
+  "bin": "001011010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "05b": {
+  "base": "013",
+  "bin": "001011011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 9
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "05c": {
+  "base": "013",
+  "bin": "001011100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   },
+   "LSU": {
+    "count": 241
+   }
+  },
+  "status": "used",
+  "total": 242
+ },
+ "05d": {
+  "base": "013",
+  "bin": "001011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "05e": {
+  "base": "013",
+  "bin": "001011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "05f": {
+  "base": "013",
+  "bin": "001011111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "060": {
+  "base": "014",
+  "bin": "001100000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 20,
+    "name": "rdsr"
+   },
+   "ALU1": {
+    "count": 1679,
+    "name": "rdsr"
+   },
+   "LSU": {
+    "count": 8
+   }
+  },
+  "status": "used",
+  "total": 1707
+ },
+ "061": {
+  "base": "014",
+  "bin": "001100001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "062": {
+  "base": "014",
+  "bin": "001100010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "063": {
+  "base": "014",
+  "bin": "001100011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1
+   },
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "064": {
+  "base": "014",
+  "bin": "001100100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   },
+   "LSU": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "065": {
+  "base": "014",
+  "bin": "001100101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "066": {
+  "base": "014",
+  "bin": "001100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "067": {
+  "base": "014",
+  "bin": "001100111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "068": {
+  "base": "015",
+  "bin": "001101000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "alt": [
+     {
+      "field": "type",
+      "name": "divstep",
+      "value": 0
+     }
+    ],
+    "count": 1985,
+    "name": "wrsr"
+   }
+  },
+  "status": "used",
+  "total": 1985
+ },
+ "069": {
+  "base": "015",
+  "bin": "001101001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "06a": {
+  "base": "015",
+  "bin": "001101010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "06b": {
+  "base": "015",
+  "bin": "001101011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   },
+   "ALU1": {
+    "count": 30,
+    "name": "wrsri"
+   }
+  },
+  "status": "used",
+  "total": 32
+ },
+ "06c": {
+  "base": "015",
+  "bin": "001101100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "06d": {
+  "base": "015",
+  "bin": "001101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "06e": {
+  "base": "015",
+  "bin": "001101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "06f": {
+  "base": "015",
+  "bin": "001101111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "070": {
+  "base": "016",
+  "bin": "001110000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 15
+   },
+   "ALU1": {
+    "count": 6
+   }
+  },
+  "status": "used",
+  "total": 21
+ },
+ "071": {
+  "base": "016",
+  "bin": "001110001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "072": {
+  "base": "016",
+  "bin": "001110010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "073": {
+  "base": "016",
+  "bin": "001110011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1
+   },
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "074": {
+  "base": "016",
+  "bin": "001110100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "075": {
+  "base": "016",
+  "bin": "001110101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "076": {
+  "base": "016",
+  "bin": "001110110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "077": {
+  "base": "016",
+  "bin": "001110111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "078": {
+  "base": "017",
+  "bin": "001111000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   },
+   "LSU": {
+    "count": 15
+   }
+  },
+  "status": "used",
+  "total": 17
+ },
+ "079": {
+  "base": "017",
+  "bin": "001111001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "07a": {
+  "base": "017",
+  "bin": "001111010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "07b": {
+  "base": "017",
+  "bin": "001111011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 357
+   },
+   "LSU": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 360
+ },
+ "07c": {
+  "base": "017",
+  "bin": "001111100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "07d": {
+  "base": "017",
+  "bin": "001111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "07e": {
+  "base": "017",
+  "bin": "001111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "07f": {
+  "base": "017",
+  "bin": "001111111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "080": {
+  "base": "020",
+  "bin": "010000000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 8
+   },
+   "LSU": {
+    "count": 310,
+    "name": "ldf64"
+   }
+  },
+  "status": "used",
+  "total": 318
+ },
+ "081": {
+  "base": "020",
+  "bin": "010000001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "082": {
+  "base": "020",
+  "bin": "010000010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "083": {
+  "base": "020",
+  "bin": "010000011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 18
+   },
+   "ALU1": {
+    "count": 26
+   }
+  },
+  "status": "used",
+  "total": 44
+ },
+ "084": {
+  "base": "020",
+  "bin": "010000100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 11
+   },
+   "LSU": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 13
+ },
+ "085": {
+  "base": "020",
+  "bin": "010000101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "086": {
+  "base": "020",
+  "bin": "010000110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "087": {
+  "base": "020",
+  "bin": "010000111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "088": {
+  "base": "021",
+  "bin": "010001000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 44,
+    "name": "sar"
+   },
+   "LSU": {
+    "count": 26
+   }
+  },
+  "status": "used",
+  "total": 70
+ },
+ "089": {
+  "base": "021",
+  "bin": "010001001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 3,
+    "name": "sar_f1"
+   },
+   "LSU": {
+    "count": 12
+   }
+  },
+  "status": "used",
+  "total": 15
+ },
+ "08a": {
+  "base": "021",
+  "bin": "010001010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 9,
+    "name": "sar_f2"
+   },
+   "LSU": {
+    "count": 227
+   }
+  },
+  "status": "used",
+  "total": 236
+ },
+ "08b": {
+  "base": "021",
+  "bin": "010001011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 205,
+    "hardware": true,
+    "name": "sari"
+   },
+   "LSU": {
+    "count": 54,
+    "name": "ldi_3"
+   }
+  },
+  "status": "used",
+  "total": 259
+ },
+ "08c": {
+  "base": "021",
+  "bin": "010001100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 3,
+    "name": "sar.c"
+   },
+   "LSU": {
+    "count": 6
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "08d": {
+  "base": "021",
+  "bin": "010001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "08e": {
+  "base": "021",
+  "bin": "010001110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 12
+   }
+  },
+  "status": "used",
+  "total": 12
+ },
+ "08f": {
+  "base": "021",
+  "bin": "010001111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 134,
+    "name": "sti_2"
+   }
+  },
+  "status": "used",
+  "total": 134
+ },
+ "090": {
+  "base": "022",
+  "bin": "010010000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 225,
+    "name": "shl"
+   },
+   "LSU": {
+    "count": 905,
+    "name": "ldf"
+   }
+  },
+  "status": "used",
+  "total": 1130
+ },
+ "091": {
+  "base": "022",
+  "bin": "010010001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 12,
+    "name": "shl_f1"
+   },
+   "LSU": {
+    "count": 15
+   }
+  },
+  "status": "used",
+  "total": 27
+ },
+ "092": {
+  "base": "022",
+  "bin": "010010010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 26,
+    "name": "shl_f2"
+   }
+  },
+  "status": "used",
+  "total": 26
+ },
+ "093": {
+  "base": "022",
+  "bin": "010010011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 1783,
+    "hardware": true,
+    "name": "shli"
+   },
+   "LSU": {
+    "count": 18
+   }
+  },
+  "status": "used",
+  "total": 1801
+ },
+ "094": {
+  "base": "022",
+  "bin": "010010100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 7,
+    "name": "shl.c"
+   },
+   "LSU": {
+    "count": 817,
+    "name": "stf"
+   }
+  },
+  "status": "used",
+  "total": 824
+ },
+ "095": {
+  "base": "022",
+  "bin": "010010101",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 5,
+    "hardware": true,
+    "name": "shl_f1.c"
+   }
+  },
+  "status": "used",
+  "total": 5
+ },
+ "096": {
+  "base": "022",
+  "bin": "010010110",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 6,
+    "name": "shl_f2.c"
+   }
+  },
+  "status": "used",
+  "total": 6
+ },
+ "097": {
+  "base": "022",
+  "bin": "010010111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 11,
+    "name": "shli.c"
+   }
+  },
+  "status": "used",
+  "total": 11
+ },
+ "098": {
+  "base": "023",
+  "bin": "010011000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 69,
+    "name": "shr"
+   },
+   "LSU": {
+    "count": 48,
+    "name": "ldf_2"
+   }
+  },
+  "status": "used",
+  "total": 117
+ },
+ "099": {
+  "base": "023",
+  "bin": "010011001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 68,
+    "name": "shr_f1"
+   }
+  },
+  "status": "used",
+  "total": 68
+ },
+ "09a": {
+  "base": "023",
+  "bin": "010011010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 33,
+    "name": "shr_f2"
+   },
+   "LSU": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 34
+ },
+ "09b": {
+  "base": "023",
+  "bin": "010011011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 1533,
+    "hardware": true,
+    "name": "shri"
+   }
+  },
+  "status": "used",
+  "total": 1533
+ },
+ "09c": {
+  "base": "023",
+  "bin": "010011100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 4,
+    "name": "shr.c"
+   },
+   "LSU": {
+    "count": 68,
+    "name": "stf_2"
+   }
+  },
+  "status": "used",
+  "total": 72
+ },
+ "09d": {
+  "base": "023",
+  "bin": "010011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "09e": {
+  "base": "023",
+  "bin": "010011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "09f": {
+  "base": "023",
+  "bin": "010011111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 12,
+    "name": "shri.c"
+   },
+   "LSU": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 13
+ },
+ "0a0": {
+  "base": "024",
+  "bin": "010100000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 14,
+    "name": "rol"
+   },
+   "LSU": {
+    "count": 4
+   }
+  },
+  "status": "used",
+  "total": 18
+ },
+ "0a1": {
+  "base": "024",
+  "bin": "010100001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2,
+    "name": "rol_f1"
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "0a2": {
+  "base": "024",
+  "bin": "010100010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0a3": {
+  "base": "024",
+  "bin": "010100011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 13,
+    "name": "roli"
+   }
+  },
+  "status": "used",
+  "total": 13
+ },
+ "0a4": {
+  "base": "024",
+  "bin": "010100100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 3,
+    "name": "rol.c"
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "0a5": {
+  "base": "024",
+  "bin": "010100101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0a6": {
+  "base": "024",
+  "bin": "010100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0a7": {
+  "base": "024",
+  "bin": "010100111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0a8": {
+  "base": "025",
+  "bin": "010101000",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0a9": {
+  "base": "025",
+  "bin": "010101001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 19,
+    "name": "ror_f1"
+   }
+  },
+  "status": "used",
+  "total": 19
+ },
+ "0aa": {
+  "base": "025",
+  "bin": "010101010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 16,
+    "name": "ror_f2"
+   }
+  },
+  "status": "used",
+  "total": 16
+ },
+ "0ab": {
+  "base": "025",
+  "bin": "010101011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 14,
+    "name": "rori"
+   }
+  },
+  "status": "used",
+  "total": 14
+ },
+ "0ac": {
+  "base": "025",
+  "bin": "010101100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 25,
+    "name": "ror.c"
+   }
+  },
+  "status": "used",
+  "total": 25
+ },
+ "0ad": {
+  "base": "025",
+  "bin": "010101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ae": {
+  "base": "025",
+  "bin": "010101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0af": {
+  "base": "025",
+  "bin": "010101111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 19
+   }
+  },
+  "status": "used",
+  "total": 19
+ },
+ "0b0": {
+  "base": "026",
+  "bin": "010110000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 7,
+    "name": "rcl"
+   },
+   "LSU": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "0b1": {
+  "base": "026",
+  "bin": "010110001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 57
+   }
+  },
+  "status": "used",
+  "total": 57
+ },
+ "0b2": {
+  "base": "026",
+  "bin": "010110010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 14
+   }
+  },
+  "status": "used",
+  "total": 14
+ },
+ "0b3": {
+  "base": "026",
+  "bin": "010110011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0b4": {
+  "base": "026",
+  "bin": "010110100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 3,
+    "name": "rcl.c"
+   },
+   "LSU": {
+    "count": 36
+   }
+  },
+  "status": "used",
+  "total": 39
+ },
+ "0b5": {
+  "base": "026",
+  "bin": "010110101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 47
+   }
+  },
+  "status": "used",
+  "total": 47
+ },
+ "0b6": {
+  "base": "026",
+  "bin": "010110110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 13
+   }
+  },
+  "status": "used",
+  "total": 13
+ },
+ "0b7": {
+  "base": "026",
+  "bin": "010110111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0b8": {
+  "base": "027",
+  "bin": "010111000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 3,
+    "name": "rcr"
+   },
+   "LSU": {
+    "count": 50
+   }
+  },
+  "status": "used",
+  "total": 53
+ },
+ "0b9": {
+  "base": "027",
+  "bin": "010111001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 30
+   }
+  },
+  "status": "used",
+  "total": 30
+ },
+ "0ba": {
+  "base": "027",
+  "bin": "010111010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0bb": {
+  "base": "027",
+  "bin": "010111011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0bc": {
+  "base": "027",
+  "bin": "010111100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 3,
+    "name": "rcr.c"
+   },
+   "LSU": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 6
+ },
+ "0bd": {
+  "base": "027",
+  "bin": "010111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 36
+   }
+  },
+  "status": "used",
+  "total": 36
+ },
+ "0be": {
+  "base": "027",
+  "bin": "010111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0bf": {
+  "base": "027",
+  "bin": "010111111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0c0": {
+  "base": "030",
+  "bin": "011000000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   },
+   "LSU": {
+    "count": 26
+   }
+  },
+  "status": "used",
+  "total": 27
+ },
+ "0c1": {
+  "base": "030",
+  "bin": "011000001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0c2": {
+  "base": "030",
+  "bin": "011000010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0c3": {
+  "base": "030",
+  "bin": "011000011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0c4": {
+  "base": "030",
+  "bin": "011000100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 82
+   }
+  },
+  "status": "used",
+  "total": 82
+ },
+ "0c5": {
+  "base": "030",
+  "bin": "011000101",
+  "cond_select": "b2+b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "0c6": {
+  "base": "030",
+  "bin": "011000110",
+  "cond_select": "b2+b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 8,
+    "hardware": true,
+    "name": "inc16.c"
+   },
+   "ALU1": {
+    "count": 1,
+    "name": "inc16.c"
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "0c7": {
+  "base": "030",
+  "bin": "011000111",
+  "cond_select": "b2+b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 8,
+    "hardware": true,
+    "name": "inc32.c"
+   },
+   "ALU1": {
+    "count": 1,
+    "name": "inc32.c"
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "0c8": {
+  "base": "031",
+  "bin": "011001000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 528,
+    "hardware": true,
+    "name": "zxtb"
+   },
+   "ALU1": {
+    "count": 133
+   }
+  },
+  "status": "used",
+  "total": 661
+ },
+ "0c9": {
+  "base": "031",
+  "bin": "011001001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ca": {
+  "base": "031",
+  "bin": "011001010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0cb": {
+  "base": "031",
+  "bin": "011001011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 448
+   }
+  },
+  "status": "used",
+  "total": 448
+ },
+ "0cc": {
+  "base": "031",
+  "bin": "011001100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0cd": {
+  "base": "031",
+  "bin": "011001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ce": {
+  "base": "031",
+  "bin": "011001110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0cf": {
+  "base": "031",
+  "bin": "011001111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0d0": {
+  "base": "032",
+  "bin": "011010000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 10
+   },
+   "LSU": {
+    "count": 18
+   }
+  },
+  "status": "used",
+  "total": 28
+ },
+ "0d1": {
+  "base": "032",
+  "bin": "011010001",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 4,
+    "name": "shl1s_f1"
+   }
+  },
+  "status": "used",
+  "total": 4
+ },
+ "0d2": {
+  "base": "032",
+  "bin": "011010010",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 5,
+    "name": "shl1s_f2"
+   }
+  },
+  "status": "used",
+  "total": 5
+ },
+ "0d3": {
+  "base": "032",
+  "bin": "011010011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "hardware": true,
+    "name": "shl1s"
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "0d4": {
+  "base": "032",
+  "bin": "011010100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   },
+   "LSU": {
+    "count": 18
+   }
+  },
+  "status": "used",
+  "total": 20
+ },
+ "0d5": {
+  "base": "032",
+  "bin": "011010101",
+  "cond_select": "b2+b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 36,
+    "hardware": true,
+    "name": "shl1s_f1.c"
+   }
+  },
+  "status": "used",
+  "total": 36
+ },
+ "0d6": {
+  "base": "032",
+  "bin": "011010110",
+  "cond_select": "b2+b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 91,
+    "hardware": true,
+    "name": "shl1s_f2.c"
+   }
+  },
+  "status": "used",
+  "total": 91
+ },
+ "0d7": {
+  "base": "032",
+  "bin": "011010111",
+  "cond_select": "b2+b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 253,
+    "hardware": true,
+    "name": "shl1s.c"
+   }
+  },
+  "status": "used",
+  "total": 253
+ },
+ "0d8": {
+  "base": "033",
+  "bin": "011011000",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "LSU": {
+    "count": 18
+   }
+  },
+  "status": "used",
+  "total": 18
+ },
+ "0d9": {
+  "base": "033",
+  "bin": "011011001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0da": {
+  "base": "033",
+  "bin": "011011010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0db": {
+  "base": "033",
+  "bin": "011011011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0dc": {
+  "base": "033",
+  "bin": "011011100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   },
+   "LSU": {
+    "count": 18
+   }
+  },
+  "status": "used",
+  "total": 20
+ },
+ "0dd": {
+  "base": "033",
+  "bin": "011011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0de": {
+  "base": "033",
+  "bin": "011011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0df": {
+  "base": "033",
+  "bin": "011011111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0e0": {
+  "base": "034",
+  "bin": "011100000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   },
+   "ALU1": {
+    "count": 479,
+    "name": "rdsr1"
+   }
+  },
+  "status": "used",
+  "total": 481
+ },
+ "0e1": {
+  "base": "034",
+  "bin": "011100001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0e2": {
+  "base": "034",
+  "bin": "011100010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0e3": {
+  "base": "034",
+  "bin": "011100011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0e4": {
+  "base": "034",
+  "bin": "011100100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "LSU": {
+    "count": 15
+   }
+  },
+  "status": "used",
+  "total": 15
+ },
+ "0e5": {
+  "base": "034",
+  "bin": "011100101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0e6": {
+  "base": "034",
+  "bin": "011100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0e7": {
+  "base": "034",
+  "bin": "011100111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0e8": {
+  "base": "035",
+  "bin": "011101000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 192
+   }
+  },
+  "status": "used",
+  "total": 192
+ },
+ "0e9": {
+  "base": "035",
+  "bin": "011101001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ea": {
+  "base": "035",
+  "bin": "011101010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0eb": {
+  "base": "035",
+  "bin": "011101011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 39
+   }
+  },
+  "status": "used",
+  "total": 39
+ },
+ "0ec": {
+  "base": "035",
+  "bin": "011101100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ed": {
+  "base": "035",
+  "bin": "011101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ee": {
+  "base": "035",
+  "bin": "011101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ef": {
+  "base": "035",
+  "bin": "011101111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0f0": {
+  "base": "036",
+  "bin": "011110000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 4
+   }
+  },
+  "status": "used",
+  "total": 4
+ },
+ "0f1": {
+  "base": "036",
+  "bin": "011110001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0f2": {
+  "base": "036",
+  "bin": "011110010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0f3": {
+  "base": "036",
+  "bin": "011110011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0f4": {
+  "base": "036",
+  "bin": "011110100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0f5": {
+  "base": "036",
+  "bin": "011110101",
+  "cond_select": "b2+b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "0f6": {
+  "base": "036",
+  "bin": "011110110",
+  "cond_select": "b2+b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 9,
+    "hardware": true,
+    "name": "dec16.c"
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "0f7": {
+  "base": "036",
+  "bin": "011110111",
+  "cond_select": "b2+b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 9,
+    "hardware": true,
+    "name": "dec32.c"
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "0f8": {
+  "base": "037",
+  "bin": "011111000",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0f9": {
+  "base": "037",
+  "bin": "011111001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0fa": {
+  "base": "037",
+  "bin": "011111010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0fb": {
+  "base": "037",
+  "bin": "011111011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0fc": {
+  "base": "037",
+  "bin": "011111100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0fd": {
+  "base": "037",
+  "bin": "011111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0fe": {
+  "base": "037",
+  "bin": "011111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "0ff": {
+  "base": "037",
+  "bin": "011111111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "100": {
+  "base": "040",
+  "bin": "100000000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 589,
+    "hardware": true,
+    "name": "add"
+   },
+   "ALU1": {
+    "count": 1128,
+    "name": "add"
+   }
+  },
+  "status": "used",
+  "total": 1717
+ },
+ "101": {
+  "base": "040",
+  "bin": "100000001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 26,
+    "name": "add"
+   },
+   "ALU1": {
+    "count": 91,
+    "name": "add"
+   }
+  },
+  "status": "used",
+  "total": 117
+ },
+ "102": {
+  "base": "040",
+  "bin": "100000010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 77,
+    "name": "add"
+   },
+   "ALU1": {
+    "count": 146,
+    "name": "add"
+   }
+  },
+  "status": "used",
+  "total": 223
+ },
+ "103": {
+  "base": "040",
+  "bin": "100000011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 5884,
+    "name": "addi"
+   },
+   "ALU1": {
+    "count": 15397,
+    "name": "addi"
+   }
+  },
+  "status": "used",
+  "total": 21281
+ },
+ "104": {
+  "base": "040",
+  "bin": "100000100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 26,
+    "hardware": true,
+    "name": "add.c"
+   },
+   "ALU1": {
+    "count": 19,
+    "name": "add.c"
+   }
+  },
+  "status": "used",
+  "total": 45
+ },
+ "105": {
+  "base": "040",
+  "bin": "100000101",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 1,
+    "name": "add.c"
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "106": {
+  "base": "040",
+  "bin": "100000110",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 6,
+    "name": "add.c"
+   }
+  },
+  "status": "used",
+  "total": 6
+ },
+ "107": {
+  "base": "040",
+  "bin": "100000111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 7,
+    "name": "addi.c"
+   },
+   "ALU1": {
+    "count": 11,
+    "name": "addi.c"
+   }
+  },
+  "status": "used",
+  "total": 18
+ },
+ "108": {
+  "base": "041",
+  "bin": "100001000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 3
+   },
+   "ALU1": {
+    "count": 6
+   }
+  },
+  "status": "used",
+  "total": 9
+ },
+ "109": {
+  "base": "041",
+  "bin": "100001001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "10a": {
+  "base": "041",
+  "bin": "100001010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "10b": {
+  "base": "041",
+  "bin": "100001011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1
+   },
+   "ALU1": {
+    "count": 95
+   }
+  },
+  "status": "used",
+  "total": 96
+ },
+ "10c": {
+  "base": "041",
+  "bin": "100001100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "name": "adc.c"
+   },
+   "ALU1": {
+    "count": 9,
+    "name": "adc.c"
+   }
+  },
+  "status": "used",
+  "total": 12
+ },
+ "10d": {
+  "base": "041",
+  "bin": "100001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "10e": {
+  "base": "041",
+  "bin": "100001110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "10f": {
+  "base": "041",
+  "bin": "100001111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "110": {
+  "base": "042",
+  "bin": "100010000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 56
+   },
+   "ALU1": {
+    "count": 55,
+    "hardware": true,
+    "name": "andn"
+   }
+  },
+  "status": "used",
+  "total": 111
+ },
+ "111": {
+  "base": "042",
+  "bin": "100010001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "112": {
+  "base": "042",
+  "bin": "100010010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "113": {
+  "base": "042",
+  "bin": "100010011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 22
+   },
+   "ALU1": {
+    "count": 5
+   }
+  },
+  "status": "used",
+  "total": 27
+ },
+ "114": {
+  "base": "042",
+  "bin": "100010100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "115": {
+  "base": "042",
+  "bin": "100010101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "116": {
+  "base": "042",
+  "bin": "100010110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "117": {
+  "base": "042",
+  "bin": "100010111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "118": {
+  "base": "043",
+  "bin": "100011000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 60,
+    "name": "xor"
+   },
+   "ALU1": {
+    "count": 89,
+    "name": "xor"
+   }
+  },
+  "status": "used",
+  "total": 149
+ },
+ "119": {
+  "base": "043",
+  "bin": "100011001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "name": "xor_f1"
+   },
+   "ALU1": {
+    "count": 5,
+    "name": "xor_f1"
+   }
+  },
+  "status": "used",
+  "total": 8
+ },
+ "11a": {
+  "base": "043",
+  "bin": "100011010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 6,
+    "name": "xor_f2"
+   }
+  },
+  "status": "used",
+  "total": 6
+ },
+ "11b": {
+  "base": "043",
+  "bin": "100011011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 25,
+    "name": "xori"
+   },
+   "ALU1": {
+    "count": 91,
+    "name": "xori"
+   }
+  },
+  "status": "used",
+  "total": 116
+ },
+ "11c": {
+  "base": "043",
+  "bin": "100011100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "name": "xor.c"
+   },
+   "ALU1": {
+    "count": 9,
+    "name": "xor.c"
+   }
+  },
+  "status": "used",
+  "total": 12
+ },
+ "11d": {
+  "base": "043",
+  "bin": "100011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "11e": {
+  "base": "043",
+  "bin": "100011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "11f": {
+  "base": "043",
+  "bin": "100011111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "120": {
+  "base": "044",
+  "bin": "100100000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 219,
+    "hardware": true,
+    "name": "and"
+   },
+   "ALU1": {
+    "count": 790,
+    "name": "and"
+   }
+  },
+  "status": "used",
+  "total": 1009
+ },
+ "121": {
+  "base": "044",
+  "bin": "100100001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 48,
+    "name": "and_f1"
+   },
+   "ALU1": {
+    "count": 67,
+    "name": "and_f1"
+   }
+  },
+  "status": "used",
+  "total": 115
+ },
+ "122": {
+  "base": "044",
+  "bin": "100100010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 10,
+    "name": "and_f2"
+   },
+   "ALU1": {
+    "count": 46,
+    "name": "and_f2"
+   }
+  },
+  "status": "used",
+  "total": 56
+ },
+ "123": {
+  "base": "044",
+  "bin": "100100011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1158,
+    "name": "andi"
+   },
+   "ALU1": {
+    "count": 1452,
+    "name": "andi"
+   }
+  },
+  "status": "used",
+  "total": 2610
+ },
+ "124": {
+  "base": "044",
+  "bin": "100100100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 40,
+    "hardware": true,
+    "name": "and.c"
+   },
+   "ALU1": {
+    "count": 63,
+    "name": "and.c"
+   }
+  },
+  "status": "used",
+  "total": 103
+ },
+ "125": {
+  "base": "044",
+  "bin": "100100101",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 4,
+    "name": "and_f1.c"
+   },
+   "ALU1": {
+    "count": 7,
+    "name": "and_f1.c"
+   }
+  },
+  "status": "used",
+  "total": 11
+ },
+ "126": {
+  "base": "044",
+  "bin": "100100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "127": {
+  "base": "044",
+  "bin": "100100111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 217,
+    "name": "andi.c"
+   },
+   "ALU1": {
+    "count": 289,
+    "name": "andi.c"
+   }
+  },
+  "status": "used",
+  "total": 506
+ },
+ "128": {
+  "base": "045",
+  "bin": "100101000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1,
+    "name": "sbb"
+   },
+   "ALU1": {
+    "count": 397,
+    "hardware": true,
+    "name": "sbb"
+   }
+  },
+  "status": "used",
+  "total": 398
+ },
+ "129": {
+  "base": "045",
+  "bin": "100101001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "12a": {
+  "base": "045",
+  "bin": "100101010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "12b": {
+  "base": "045",
+  "bin": "100101011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "12c": {
+  "base": "045",
+  "bin": "100101100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "name": "sbb.c"
+   },
+   "ALU1": {
+    "count": 13,
+    "name": "sbb.c"
+   }
+  },
+  "status": "used",
+  "total": 16
+ },
+ "12d": {
+  "base": "045",
+  "bin": "100101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "12e": {
+  "base": "045",
+  "bin": "100101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "12f": {
+  "base": "045",
+  "bin": "100101111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "130": {
+  "base": "046",
+  "bin": "100110000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 327,
+    "name": "sub_2"
+   },
+   "ALU1": {
+    "count": 588,
+    "name": "sub_2"
+   }
+  },
+  "status": "used",
+  "total": 915
+ },
+ "131": {
+  "base": "046",
+  "bin": "100110001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "132": {
+  "base": "046",
+  "bin": "100110010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "133": {
+  "base": "046",
+  "bin": "100110011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 29,
+    "name": "subi_2"
+   },
+   "ALU1": {
+    "count": 39,
+    "name": "subi_2"
+   }
+  },
+  "status": "used",
+  "total": 68
+ },
+ "134": {
+  "base": "046",
+  "bin": "100110100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 971,
+    "name": "sub_2.c"
+   },
+   "ALU1": {
+    "count": 1367,
+    "name": "sub_2.c"
+   }
+  },
+  "status": "used",
+  "total": 2338
+ },
+ "135": {
+  "base": "046",
+  "bin": "100110101",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 321,
+    "name": "sub_f1.c"
+   },
+   "ALU1": {
+    "count": 214,
+    "name": "sub_f1.c"
+   }
+  },
+  "status": "used",
+  "total": 535
+ },
+ "136": {
+  "base": "046",
+  "bin": "100110110",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 21,
+    "name": "sub_f2.c"
+   },
+   "ALU1": {
+    "count": 35,
+    "name": "sub_f2.c"
+   }
+  },
+  "status": "used",
+  "total": 56
+ },
+ "137": {
+  "base": "046",
+  "bin": "100110111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 374,
+    "name": "subi_2.c"
+   },
+   "ALU1": {
+    "count": 523,
+    "name": "subi_2.c"
+   }
+  },
+  "status": "used",
+  "total": 897
+ },
+ "138": {
+  "base": "047",
+  "bin": "100111000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 6925,
+    "name": "or"
+   },
+   "ALU1": {
+    "count": 6439,
+    "name": "or"
+   }
+  },
+  "status": "used",
+  "total": 13364
+ },
+ "139": {
+  "base": "047",
+  "bin": "100111001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 300,
+    "name": "or_f1"
+   },
+   "ALU1": {
+    "count": 400,
+    "name": "or_f1"
+   }
+  },
+  "status": "used",
+  "total": 700
+ },
+ "13a": {
+  "base": "047",
+  "bin": "100111010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 36,
+    "name": "or_f2"
+   },
+   "ALU1": {
+    "count": 78,
+    "name": "or_f2"
+   }
+  },
+  "status": "used",
+  "total": 114
+ },
+ "13b": {
+  "base": "047",
+  "bin": "100111011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2530,
+    "name": "ori"
+   },
+   "ALU1": {
+    "count": 3142,
+    "name": "ori"
+   }
+  },
+  "status": "used",
+  "total": 5672
+ },
+ "13c": {
+  "base": "047",
+  "bin": "100111100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 14,
+    "hardware": true,
+    "name": "or.c"
+   },
+   "ALU1": {
+    "count": 19,
+    "name": "or.c"
+   }
+  },
+  "status": "used",
+  "total": 33
+ },
+ "13d": {
+  "base": "047",
+  "bin": "100111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "13e": {
+  "base": "047",
+  "bin": "100111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "13f": {
+  "base": "047",
+  "bin": "100111111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 3,
+    "name": "ori.c"
+   },
+   "ALU1": {
+    "count": 16,
+    "name": "ori.c"
+   }
+  },
+  "status": "used",
+  "total": 19
+ },
+ "140": {
+  "base": "050",
+  "bin": "101000000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 278
+   },
+   "ALU1": {
+    "count": 632
+   }
+  },
+  "status": "used",
+  "total": 910
+ },
+ "141": {
+  "base": "050",
+  "bin": "101000001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "142": {
+  "base": "050",
+  "bin": "101000010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "143": {
+  "base": "050",
+  "bin": "101000011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 10
+   },
+   "ALU1": {
+    "count": 10
+   }
+  },
+  "status": "used",
+  "total": 20
+ },
+ "144": {
+  "base": "050",
+  "bin": "101000100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 25
+   }
+  },
+  "status": "used",
+  "total": 25
+ },
+ "145": {
+  "base": "050",
+  "bin": "101000101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "146": {
+  "base": "050",
+  "bin": "101000110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "147": {
+  "base": "050",
+  "bin": "101000111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "148": {
+  "base": "051",
+  "bin": "101001000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1022,
+    "hardware": true,
+    "name": "nop.2"
+   },
+   "ALU1": {
+    "count": 1001,
+    "hardware": true,
+    "name": "nop.2"
+   }
+  },
+  "status": "used",
+  "total": 2023
+ },
+ "149": {
+  "base": "051",
+  "bin": "101001001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "14a": {
+  "base": "051",
+  "bin": "101001010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "14b": {
+  "base": "051",
+  "bin": "101001011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 34752,
+    "name": "nop"
+   },
+   "ALU1": {
+    "count": 23715,
+    "hardware": true,
+    "name": "nop"
+   }
+  },
+  "status": "used",
+  "total": 58467
+ },
+ "14c": {
+  "base": "051",
+  "bin": "101001100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "14d": {
+  "base": "051",
+  "bin": "101001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "14e": {
+  "base": "051",
+  "bin": "101001110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "14f": {
+  "base": "051",
+  "bin": "101001111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "150": {
+  "base": "052",
+  "bin": "101010000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 23
+   },
+   "ALU1": {
+    "count": 158
+   }
+  },
+  "status": "used",
+  "total": 181
+ },
+ "151": {
+  "base": "052",
+  "bin": "101010001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "152": {
+  "base": "052",
+  "bin": "101010010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "153": {
+  "base": "052",
+  "bin": "101010011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 4
+   }
+  },
+  "status": "used",
+  "total": 4
+ },
+ "154": {
+  "base": "052",
+  "bin": "101010100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 14
+   }
+  },
+  "status": "used",
+  "total": 14
+ },
+ "155": {
+  "base": "052",
+  "bin": "101010101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "156": {
+  "base": "052",
+  "bin": "101010110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "157": {
+  "base": "052",
+  "bin": "101010111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "158": {
+  "base": "053",
+  "bin": "101011000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 85
+   }
+  },
+  "status": "used",
+  "total": 85
+ },
+ "159": {
+  "base": "053",
+  "bin": "101011001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "15a": {
+  "base": "053",
+  "bin": "101011010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "15b": {
+  "base": "053",
+  "bin": "101011011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "15c": {
+  "base": "053",
+  "bin": "101011100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "15d": {
+  "base": "053",
+  "bin": "101011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "15e": {
+  "base": "053",
+  "bin": "101011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "15f": {
+  "base": "053",
+  "bin": "101011111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "160": {
+  "base": "054",
+  "bin": "101100000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 79,
+    "name": "rdsr2"
+   },
+   "ALU1": {
+    "count": 153,
+    "name": "rdsr2"
+   }
+  },
+  "status": "used",
+  "total": 232
+ },
+ "161": {
+  "base": "054",
+  "bin": "101100001",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   },
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 5
+ },
+ "162": {
+  "base": "054",
+  "bin": "101100010",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   },
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 5
+ },
+ "163": {
+  "base": "054",
+  "bin": "101100011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 690,
+    "name": "andi_2.c"
+   },
+   "ALU1": {
+    "count": 714,
+    "hardware": true,
+    "name": "andi_2.c"
+   }
+  },
+  "status": "used",
+  "total": 1404
+ },
+ "164": {
+  "base": "054",
+  "bin": "101100100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "165": {
+  "base": "054",
+  "bin": "101100101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "166": {
+  "base": "054",
+  "bin": "101100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "167": {
+  "base": "054",
+  "bin": "101100111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "168": {
+  "base": "055",
+  "bin": "101101000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 101
+   }
+  },
+  "status": "used",
+  "total": 101
+ },
+ "169": {
+  "base": "055",
+  "bin": "101101001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "16a": {
+  "base": "055",
+  "bin": "101101010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "16b": {
+  "base": "055",
+  "bin": "101101011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 4
+   }
+  },
+  "status": "used",
+  "total": 4
+ },
+ "16c": {
+  "base": "055",
+  "bin": "101101100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "16d": {
+  "base": "055",
+  "bin": "101101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "16e": {
+  "base": "055",
+  "bin": "101101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "16f": {
+  "base": "055",
+  "bin": "101101111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "170": {
+  "base": "056",
+  "bin": "101110000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1698,
+    "name": "sub"
+   },
+   "ALU1": {
+    "count": 2347,
+    "name": "sub"
+   }
+  },
+  "status": "used",
+  "total": 4045
+ },
+ "171": {
+  "base": "056",
+  "bin": "101110001",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 177,
+    "name": "sub_f1"
+   },
+   "ALU1": {
+    "count": 190,
+    "name": "sub_f1"
+   }
+  },
+  "status": "used",
+  "total": 367
+ },
+ "172": {
+  "base": "056",
+  "bin": "101110010",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 44,
+    "name": "sub_f2"
+   },
+   "ALU1": {
+    "count": 70,
+    "name": "sub_f2"
+   }
+  },
+  "status": "used",
+  "total": 114
+ },
+ "173": {
+  "base": "056",
+  "bin": "101110011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 819,
+    "name": "subi"
+   },
+   "ALU1": {
+    "count": 884,
+    "name": "subi"
+   }
+  },
+  "status": "used",
+  "total": 1703
+ },
+ "174": {
+  "base": "056",
+  "bin": "101110100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 3,
+    "name": "sub_b26.c"
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "175": {
+  "base": "056",
+  "bin": "101110101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "176": {
+  "base": "056",
+  "bin": "101110110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "177": {
+  "base": "056",
+  "bin": "101110111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "178": {
+  "base": "057",
+  "bin": "101111000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 39
+   },
+   "ALU1": {
+    "count": 50
+   }
+  },
+  "status": "used",
+  "total": 89
+ },
+ "179": {
+  "base": "057",
+  "bin": "101111001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "17a": {
+  "base": "057",
+  "bin": "101111010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "17b": {
+  "base": "057",
+  "bin": "101111011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 3
+   },
+   "ALU1": {
+    "count": 132
+   }
+  },
+  "status": "used",
+  "total": 135
+ },
+ "17c": {
+  "base": "057",
+  "bin": "101111100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "17d": {
+  "base": "057",
+  "bin": "101111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "17e": {
+  "base": "057",
+  "bin": "101111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "17f": {
+  "base": "057",
+  "bin": "101111111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "180": {
+  "base": "060",
+  "bin": "110000000",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "181": {
+  "base": "060",
+  "bin": "110000001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "182": {
+  "base": "060",
+  "bin": "110000010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 79
+   }
+  },
+  "status": "used",
+  "total": 79
+ },
+ "183": {
+  "base": "060",
+  "bin": "110000011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 6088,
+    "name": "addil"
+   }
+  },
+  "status": "used",
+  "total": 6088
+ },
+ "184": {
+  "base": "060",
+  "bin": "110000100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "185": {
+  "base": "060",
+  "bin": "110000101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "186": {
+  "base": "060",
+  "bin": "110000110",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "187": {
+  "base": "060",
+  "bin": "110000111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "188": {
+  "base": "061",
+  "bin": "110001000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "189": {
+  "base": "061",
+  "bin": "110001001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "18a": {
+  "base": "061",
+  "bin": "110001010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "18b": {
+  "base": "061",
+  "bin": "110001011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "18c": {
+  "base": "061",
+  "bin": "110001100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "18d": {
+  "base": "061",
+  "bin": "110001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "18e": {
+  "base": "061",
+  "bin": "110001110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "18f": {
+  "base": "061",
+  "bin": "110001111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "190": {
+  "base": "062",
+  "bin": "110010000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 58
+   }
+  },
+  "status": "used",
+  "total": 58
+ },
+ "191": {
+  "base": "062",
+  "bin": "110010001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "192": {
+  "base": "062",
+  "bin": "110010010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "193": {
+  "base": "062",
+  "bin": "110010011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 10
+   }
+  },
+  "status": "used",
+  "total": 10
+ },
+ "194": {
+  "base": "062",
+  "bin": "110010100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "195": {
+  "base": "062",
+  "bin": "110010101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "196": {
+  "base": "062",
+  "bin": "110010110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "197": {
+  "base": "062",
+  "bin": "110010111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "198": {
+  "base": "063",
+  "bin": "110011000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 137
+   }
+  },
+  "status": "used",
+  "total": 137
+ },
+ "199": {
+  "base": "063",
+  "bin": "110011001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "19a": {
+  "base": "063",
+  "bin": "110011010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "19b": {
+  "base": "063",
+  "bin": "110011011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 5,
+    "name": "xoril"
+   },
+   "ALU1": {
+    "count": 27
+   }
+  },
+  "status": "used",
+  "total": 32
+ },
+ "19c": {
+  "base": "063",
+  "bin": "110011100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "19d": {
+  "base": "063",
+  "bin": "110011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "19e": {
+  "base": "063",
+  "bin": "110011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "19f": {
+  "base": "063",
+  "bin": "110011111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1a0": {
+  "base": "064",
+  "bin": "110100000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 715,
+    "hardware": true,
+    "name": "sel_2.c2"
+   }
+  },
+  "status": "used",
+  "total": 715
+ },
+ "1a1": {
+  "base": "064",
+  "bin": "110100001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 11
+   }
+  },
+  "status": "used",
+  "total": 11
+ },
+ "1a2": {
+  "base": "064",
+  "bin": "110100010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 94
+   },
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 96
+ },
+ "1a3": {
+  "base": "064",
+  "bin": "110100011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 1404,
+    "name": "andil"
+   },
+   "ALU1": {
+    "count": 211,
+    "name": "sel_2.c2"
+   }
+  },
+  "status": "used",
+  "total": 1615
+ },
+ "1a4": {
+  "base": "064",
+  "bin": "110100100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "1a5": {
+  "base": "064",
+  "bin": "110100101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1a6": {
+  "base": "064",
+  "bin": "110100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1a7": {
+  "base": "064",
+  "bin": "110100111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 404,
+    "name": "andil.c"
+   }
+  },
+  "status": "used",
+  "total": 404
+ },
+ "1a8": {
+  "base": "065",
+  "bin": "110101000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 1031,
+    "hardware": true,
+    "name": "sel.c2"
+   }
+  },
+  "status": "used",
+  "total": 1031
+ },
+ "1a9": {
+  "base": "065",
+  "bin": "110101001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 13
+   }
+  },
+  "status": "used",
+  "total": 13
+ },
+ "1aa": {
+  "base": "065",
+  "bin": "110101010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "1ab": {
+  "base": "065",
+  "bin": "110101011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 231,
+    "name": "sel.c2"
+   }
+  },
+  "status": "used",
+  "total": 231
+ },
+ "1ac": {
+  "base": "065",
+  "bin": "110101100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "1ad": {
+  "base": "065",
+  "bin": "110101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1ae": {
+  "base": "065",
+  "bin": "110101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1af": {
+  "base": "065",
+  "bin": "110101111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1b0": {
+  "base": "066",
+  "bin": "110110000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 254,
+    "name": "sel_2.c3"
+   }
+  },
+  "status": "used",
+  "total": 254
+ },
+ "1b1": {
+  "base": "066",
+  "bin": "110110001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1b2": {
+  "base": "066",
+  "bin": "110110010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1b3": {
+  "base": "066",
+  "bin": "110110011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 4,
+    "name": "subil_2"
+   },
+   "ALU1": {
+    "count": 20,
+    "name": "sel_2.c3"
+   }
+  },
+  "status": "used",
+  "total": 24
+ },
+ "1b4": {
+  "base": "066",
+  "bin": "110110100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "1b5": {
+  "base": "066",
+  "bin": "110110101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1b6": {
+  "base": "066",
+  "bin": "110110110",
+  "cond_select": "b2",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 10
+   }
+  },
+  "status": "used",
+  "total": 10
+ },
+ "1b7": {
+  "base": "066",
+  "bin": "110110111",
+  "cond_select": "b2",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {
+   "ALU0": {
+    "count": 187,
+    "name": "subil_2.c"
+   }
+  },
+  "status": "used",
+  "total": 187
+ },
+ "1b8": {
+  "base": "067",
+  "bin": "110111000",
+  "cond_select": "none",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 132
+   }
+  },
+  "status": "used",
+  "total": 132
+ },
+ "1b9": {
+  "base": "067",
+  "bin": "110111001",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "1ba": {
+  "base": "067",
+  "bin": "110111010",
+  "cond_select": "none",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 18
+   }
+  },
+  "status": "used",
+  "total": 18
+ },
+ "1bb": {
+  "base": "067",
+  "bin": "110111011",
+  "cond_select": "none",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 3566,
+    "name": "oril"
+   },
+   "ALU1": {
+    "count": 39
+   }
+  },
+  "status": "used",
+  "total": 3605
+ },
+ "1bc": {
+  "base": "067",
+  "bin": "110111100",
+  "cond_select": "b2",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "1bd": {
+  "base": "067",
+  "bin": "110111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1be": {
+  "base": "067",
+  "bin": "110111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1bf": {
+  "base": "067",
+  "bin": "110111111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1c0": {
+  "base": "070",
+  "bin": "111000000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 328
+   },
+   "ALU1": {
+    "count": 14
+   }
+  },
+  "status": "used",
+  "total": 342
+ },
+ "1c1": {
+  "base": "070",
+  "bin": "111000001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1c2": {
+  "base": "070",
+  "bin": "111000010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1c3": {
+  "base": "070",
+  "bin": "111000011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1c4": {
+  "base": "070",
+  "bin": "111000100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "1c5": {
+  "base": "070",
+  "bin": "111000101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1c6": {
+  "base": "070",
+  "bin": "111000110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1c7": {
+  "base": "070",
+  "bin": "111000111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1c8": {
+  "base": "071",
+  "bin": "111001000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 28
+   }
+  },
+  "status": "used",
+  "total": 28
+ },
+ "1c9": {
+  "base": "071",
+  "bin": "111001001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1ca": {
+  "base": "071",
+  "bin": "111001010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1cb": {
+  "base": "071",
+  "bin": "111001011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 2
+   }
+  },
+  "status": "used",
+  "total": 2
+ },
+ "1cc": {
+  "base": "071",
+  "bin": "111001100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "1cd": {
+  "base": "071",
+  "bin": "111001101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1ce": {
+  "base": "071",
+  "bin": "111001110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1cf": {
+  "base": "071",
+  "bin": "111001111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1d0": {
+  "base": "072",
+  "bin": "111010000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "1d1": {
+  "base": "072",
+  "bin": "111010001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1d2": {
+  "base": "072",
+  "bin": "111010010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1d3": {
+  "base": "072",
+  "bin": "111010011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1d4": {
+  "base": "072",
+  "bin": "111010100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 3
+ },
+ "1d5": {
+  "base": "072",
+  "bin": "111010101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1d6": {
+  "base": "072",
+  "bin": "111010110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1d7": {
+  "base": "072",
+  "bin": "111010111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1d8": {
+  "base": "073",
+  "bin": "111011000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 8
+   }
+  },
+  "status": "used",
+  "total": 8
+ },
+ "1d9": {
+  "base": "073",
+  "bin": "111011001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1da": {
+  "base": "073",
+  "bin": "111011010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1db": {
+  "base": "073",
+  "bin": "111011011",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1dc": {
+  "base": "073",
+  "bin": "111011100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "1dd": {
+  "base": "073",
+  "bin": "111011101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1de": {
+  "base": "073",
+  "bin": "111011110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1df": {
+  "base": "073",
+  "bin": "111011111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1e0": {
+  "base": "074",
+  "bin": "111100000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 284,
+    "name": "rdsr3"
+   }
+  },
+  "status": "used",
+  "total": 284
+ },
+ "1e1": {
+  "base": "074",
+  "bin": "111100001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1e2": {
+  "base": "074",
+  "bin": "111100010",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 5
+   }
+  },
+  "status": "used",
+  "total": 5
+ },
+ "1e3": {
+  "base": "074",
+  "bin": "111100011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 707,
+    "hardware": true,
+    "name": "andil_2.c"
+   },
+   "ALU1": {
+    "count": 12
+   }
+  },
+  "status": "used",
+  "total": 719
+ },
+ "1e4": {
+  "base": "074",
+  "bin": "111100100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1e5": {
+  "base": "074",
+  "bin": "111100101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1e6": {
+  "base": "074",
+  "bin": "111100110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1e7": {
+  "base": "074",
+  "bin": "111100111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1e8": {
+  "base": "075",
+  "bin": "111101000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 623
+   }
+  },
+  "status": "used",
+  "total": 623
+ },
+ "1e9": {
+  "base": "075",
+  "bin": "111101001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1ea": {
+  "base": "075",
+  "bin": "111101010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1eb": {
+  "base": "075",
+  "bin": "111101011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 50
+   }
+  },
+  "status": "used",
+  "total": 50
+ },
+ "1ec": {
+  "base": "075",
+  "bin": "111101100",
+  "cond_select": "b2+b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 1
+   }
+  },
+  "status": "used",
+  "total": 1
+ },
+ "1ed": {
+  "base": "075",
+  "bin": "111101101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1ee": {
+  "base": "075",
+  "bin": "111101110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1ef": {
+  "base": "075",
+  "bin": "111101111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1f0": {
+  "base": "076",
+  "bin": "111110000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 20
+   }
+  },
+  "status": "used",
+  "total": 20
+ },
+ "1f1": {
+  "base": "076",
+  "bin": "111110001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1f2": {
+  "base": "076",
+  "bin": "111110010",
+  "cond_select": "b6",
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 74
+   }
+  },
+  "status": "used",
+  "total": 74
+ },
+ "1f3": {
+  "base": "076",
+  "bin": "111110011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU0": {
+    "count": 421,
+    "name": "subil"
+   },
+   "ALU1": {
+    "count": 3
+   }
+  },
+  "status": "used",
+  "total": 424
+ },
+ "1f4": {
+  "base": "076",
+  "bin": "111110100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1f5": {
+  "base": "076",
+  "bin": "111110101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1f6": {
+  "base": "076",
+  "bin": "111110110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1f7": {
+  "base": "076",
+  "bin": "111110111",
+  "cond_select": null,
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1f8": {
+  "base": "077",
+  "bin": "111111000",
+  "cond_select": "b6",
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 65
+   }
+  },
+  "status": "used",
+  "total": 65
+ },
+ "1f9": {
+  "base": "077",
+  "bin": "111111001",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1fa": {
+  "base": "077",
+  "bin": "111111010",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": false,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1fb": {
+  "base": "077",
+  "bin": "111111011",
+  "cond_select": "b6",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": false,
+  "slots": {
+   "ALU1": {
+    "count": 8
+   }
+  },
+  "status": "used",
+  "total": 8
+ },
+ "1fc": {
+  "base": "077",
+  "bin": "111111100",
+  "cond_select": null,
+  "form": "register",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1fd": {
+  "base": "077",
+  "bin": "111111101",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1fe": {
+  "base": "077",
+  "bin": "111111110",
+  "cond_select": null,
+  "form": "no-register-operand",
+  "long_immediate": false,
+  "sets_condition": true,
+  "slots": {},
+  "status": "unused-in-image",
+  "total": 0
+ },
+ "1ff": {
+  "base": "077",
+  "bin": "111111111",
+  "cond_select": "b2+b6",
+  "form": "immediate",
+  "long_immediate": true,
+  "sets_condition": true,
+  "slots": {
+   "ALU1": {
+    "count": 5
+   }
+  },
+  "status": "used",
+  "total": 5
+ }
+}

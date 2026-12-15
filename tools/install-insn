@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""install-insn -- give a live Transmeta CPU a new x86 instruction, at runtime, from user space.
+
+CMS decodes x86 through a table of handler addresses in its own memory. Pointing one entry at code
+you planted makes an undefined opcode run that code, for every process on the machine, until the
+next reboot -- a warm `reboot` clears it, and a power cycle clears it whatever else happens. This
+tool does the plant, the verification and the entry write, in that order, and refuses to do them
+out of order.
+
+    install-insn status  --opcode 0f37
+    install-insn plant   --payload engine.manifest
+    install-insn verify  --payload engine.manifest
+    install-insn arm     --opcode 0f37 --payload engine.manifest
+    install-insn remove  --opcode 0f37 --stock 0x00101228
+    install-insn install --opcode 0f37 --payload engine.manifest     # plant, verify, then arm
+
+NOTHING HERE IS SPECIFIC TO BRAINFUCK. The payload is a manifest file; `build-payload` writes one,
+and any other generator that emits the same four columns works the same way. The opcode is an
+argument, and its table entry is computed from it.
+
+THE ORDER IS THE SAFETY PROPERTY, not a convention. An entry pointed at a payload is live for
+every process on the machine; a stock entry with a payload sitting in RAM raises #UD exactly as it
+always did. So the payload must be fully present BEFORE the entry moves. A script whose plant
+batches had been refused once wrote the entry anyway, the opcode reached four zero words,
+and executing zeros is not a return -- the core stopped. `arm` therefore verifies first and
+refuses on a single bad word, and `--force` is deliberately not offered.
+
+BUT READ THAT CLAIM EXACTLY, BECAUSE VERIFYING REPAIRS. The probe `verify` sends each cell is that
+cell's own word from the manifest, and a probe is a store, so a cell that merely held the wrong
+word holds the right one once `verify` has looked at it -- the discrepancy is gone by the time the
+count is printed. Measured: a region with one word corrupted verified as `271 of 274 ... 3 not
+clean`, and the very next `verify` of the same untouched region reported `274 of 274`. So
+`arm` refuses on a bad word it is THE FIRST to see, and a `verify` run by hand beforehand will have
+repaired the word that would have stopped the `arm`. What survives either way is the property that
+matters: the entry does not move until the region has been read against the manifest. A cell the
+primitive cannot WRITE, as against one that merely held the wrong word, is not repaired by being
+probed, so its mismatch is still there for the pass that follows -- but that half is what the
+mechanism gives, not something measured here. The negative test above covers only the word `arm`
+is first to see; no unwritable cell was put in front of it. Do not read `verify` as a repeatable
+diagnostic; read it as a plant that reports what it displaced.
+
+EVERY SUBCOMMAND HERE WRITES, INCLUDING THE ONES THAT SOUND LIKE READS. Under the write patch the
+`CPUID` quarter that would load EBX stores it, so there is no call that only looks: a read hands
+the cell a word and returns what was there before. `plant` and `verify` therefore probe each cell
+with that cell's own word from the manifest, so an intact region does not move and an unplanted one
+is planted by the asking -- budget `plant` as a plant, not as a survey. `status` probes the entry
+with the stock #UD word, so ASKING WHETHER THE OPCODE IS ARMED DISARMS IT; that is the safe
+direction, and it is reported rather than hidden. `arm` and `remove` do not probe the entry at all:
+each is a single store that returns the word it displaced. See `store_entry`.
+
+THE EXIT CODES, BECAUSE A SCRIPT BRANCHES ON THEM. 0 is "the postcondition holds": for `status`
+the entry holds the `--engine` you named, for `arm` and `remove` the entry holds the word that
+subcommand writes, for `plant` and `verify` every word matches. 1 is "it answered, and the answer
+is no" -- `status` on a stock entry returns 1, which is not an error but the query coming back
+false. 3 is the aim guard: the word went to a line the tool cannot name, nothing was read, and the
+cell it names may be untouched. Anything else is a transport or usage failure. `status` returning 1
+for "not armed" surprised a transcript here, so it is written down rather than left to be read
+off a capture.
+
+WHERE THE ENTRY ADDRESS COMES FROM. For a two-byte opcode `0f XX` the entry is
+`0x18e4f4 + 4 * XX`, which gives 0x18e5d0 for `0f 37` and 0x18e6d0 for `0f 77` -- both planted and
+run on hardware. One-byte opcodes live in a different table whose base rests on a single
+observation here, so they need an explicit --entry and the tool says so rather than guessing.
+
+ADDRESSES ARE CMS 4.5.2's. A different build moves them; --entry takes an override, and nothing
+here reads a build stamp, so a 4.4.1 part needs its own numbers. The promotion bound is a separate
+tool, `promotion-bound`, which carries its own --at.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CMSMEM = os.path.join(HERE, "cms-mem.sh")
+
+# The two-byte opcode table. 0x18e4f4 + 4*0x37 = 0x18e5d0 and + 4*0x77 = 0x18e6d0, both seen to
+# plant and run on hardware.
+ROW_0F_BASE = 0x18E4F4
+# Row 0, the one-byte table: 0x18c8f4 is opcode 0x00's entry. ONE data point, so this is used only
+# to explain the --entry requirement and never to compute an address.
+ROW_1B_BASE_UNCONFIRMED = 0x18C8F4
+
+
+_WARNED = set()        # (manifest, line) already announced, so a second parse stays quiet
+
+
+def die(msg):
+    sys.exit("install-insn: " + msg)
+
+
+def entry_for(opcode, override):
+    """The decode-table entry address for an opcode string like '0f37', or an override."""
+    if override is not None:
+        return override
+    s = opcode.lower().replace("0x", "").replace(" ", "")
+    if not re.fullmatch(r"[0-9a-f]{2,4}", s):
+        die("--opcode takes hex bytes, e.g. 0f37 or 37; got %r" % opcode)
+    if len(s) == 4:
+        if not s.startswith("0f"):
+            die("only the 0f two-byte map has a known entry base; for %s pass --entry" % s)
+        return ROW_0F_BASE + 4 * int(s[2:], 16)
+    die("a one-byte opcode needs --entry: this tool's base for that table (0x%06x) rests on a "
+        "single observation and is not safe to compute from. Two-byte 0f XX opcodes are "
+        "computed." % ROW_1B_BASE_UNCONFIRMED)
+
+
+def manifest(path):
+    """[(addr, word, pre)] from a payload manifest; comments and blank lines skipped.
+
+    Columns are STEP ADDRESS WORD PRE-VALUE. PRE-VALUE is what the cell held before the payload
+    was first written -- the extent's zero for a fresh region -- and it is what a plant passes as
+    `current` so the primitive's claim check means something.
+    """
+    rows, seen, entries = [], {}, []
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            if line.startswith("#") or not line.strip():
+                continue
+            m = re.match(r"^(\S+)\s+0x([0-9a-fA-F]+)\s+([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s*$",
+                         line)
+            if not m:
+                die("%s line %d is not 'STEP ADDRESS WORD PRE': %s" % (path, n, line.rstrip()))
+            step, addr = m.group(1), int(m.group(2), 16)
+            word, pre = int(m.group(3), 16), int(m.group(4), 16)
+            # A PAYLOAD MANIFEST MUST NOT CARRY THE DECODE-TABLE ENTRY. A manifest generator may
+            # append an `entry` row naming 0x18e5d0, and it matches the data-row pattern exactly,
+            # so `plant` would write the entry inside the payload batch -- BEFORE the verification
+            # that `arm` exists to run first. That ordering is what a core stop came out of once,
+            # so this refuses rather than skipping: a silently ignored row leaves a
+            # manifest believing it did something.
+            if step.lower().startswith("entry"):
+                entries.append((n, addr, word))
+                continue
+            if addr in seen:
+                die("%s names 0x%06x twice, at lines %d and %d" % (path, addr, seen[addr], n))
+            seen[addr] = n
+            rows.append((addr, word, pre))
+    if not rows:
+        die("%s holds no payload rows" % path)
+    for n, addr, word in entries:
+        if (path, n) in _WARNED:
+            continue
+        _WARNED.add((path, n))
+        print("install-insn: %s line %d is an ENTRY row (0x%06x <- 0x%08x) and is NOT part of "
+              "the payload.\n    `arm` writes the entry after the payload verifies, at the "
+              "address --opcode or --entry gives." % (path, n, addr, word), file=sys.stderr)
+    rows.sort()
+    return rows
+
+
+def part_args(a):
+    out = []
+    if a.part:
+        out += ["--part", a.part]
+    if a.track:
+        out += ["--track", a.track]
+    return out
+
+
+def cms_word(a, *argv):
+    """(exit status, output). Never raises on a non-zero status -- the status IS the result."""
+    p = subprocess.run([CMSMEM] + list(argv) + part_args(a),
+                       capture_output=True, text=True)
+    return p.returncode, (p.stdout + p.stderr)
+
+
+def pair(rows_by_addr, addr):
+    """The +8/+12 aim guard for `addr`, from the manifest, or zeros past its end."""
+    return rows_by_addr.get(addr + 8, 0), rows_by_addr.get(addr + 12, 0)
+
+
+def store_entry(a, entry, word, claim):
+    """One store into the entry. (exit status, the word it displaced or None, output).
+
+    THE ENTRY IS NEVER PROBED FIRST, AND THAT IS THE WHOLE POINT. There is no non-storing read
+    under the write patch, so a probe that asks what the entry holds LEAVES ITS EXPECTATION IN THE
+    ENTRY -- and the entry is the opcode's dispatch. `arm` and `remove` both used to read, then
+    write what the read had learned, which costs two stores where one will do and puts a word
+    nobody chose in the cell between them. `remove`'s probe was what actually disarmed the opcode;
+    its write then re-checked a claim its own probe had invalidated, and REFUSED on the normal path.
+
+    A SINGLE STORE RETURNS THE DISPLACED WORD, which is the read, so one call does both jobs. The
+    claim is then a REPORT and not a gate: the store has already landed by the time the claim is
+    compared, so passing the word we intend to leave means `OK` is "it already held this" and
+    `REFUSED` is "it held something else, which is this" -- both of them success, because the
+    postcondition is what the cell holds now.
+
+    THE ONE THING THAT CAN GENUINELY FAIL IS THE AIM. Exit 3 is the +8/+12 guard, and it means the
+    leaf named another line: the word went somewhere this tool cannot name, and the entry is
+    unread AND possibly unwritten. That is the only path these callers treat as a failure.
+    """
+    rc, out = cms_word(a, "write", "0x%06x" % entry, "0x%08x" % word, "0x%08x" % claim,
+                       "0x%08x" % a.entry_pair, "0x%08x" % a.entry_pair)
+    got = (re.search(r"OK: stored \S+ over ([0-9a-f]{8})", out)
+           or re.search(r"cell held ([0-9a-f]{8})", out))
+    return rc, (int(got.group(1), 16) if got else None), out
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(a):
+    """What the entry holds. THIS WRITES, and which word it writes is the whole safety question.
+
+    There is no non-storing read under the write patch: the quarter that would load EBX stores it,
+    so every call hands the cell a word and returns what was there before. A read therefore has to
+    choose what to leave behind, and for this cell the choice is not cosmetic -- the cell IS the
+    opcode's dispatch.
+
+    THIS PROBED WITH `--engine`, WHICH ARMED THE OPCODE AS A SIDE EFFECT OF ASKING WHETHER IT WAS
+    ARMED. On a part whose payload region was still zeros that pointed the opcode at zeros, which is
+    the core stop this tool's own header is about, and with `--engine` left off it probed with the
+    literal 0 and pointed the opcode at CMS address 0. So it probes with `--entry-pair` instead,
+    whose default 0x00101228 is the word the stock entry already holds on the `0f` undefined-opcode
+    run -- so the probe either changes nothing or disarms, and it can never aim the opcode at memory
+    nothing has verified. THAT IS A PROPERTY OF THE DEFAULT AND NOT OF THE TOOL: a caller who
+    overrides --entry-pair for another run is choosing what this call leaves in the entry.
+
+    THE COST IS THAT ASKING DISARMS. A cell that held the payload base holds the stock word after
+    this call, which is reported rather than hidden -- and re-arming goes through `arm`, which
+    verifies the payload first. An answer that costs a disarm is a fair price for one that cannot
+    stop the core.
+    """
+    entry = entry_for(a.opcode, a.entry)
+    print("opcode   %s" % a.opcode)
+    print("entry    0x%06x" % entry)
+    rc, out = cms_word(a, "read", "0x%06x" % entry, "0x%08x" % a.entry_pair,
+                     "0x%08x" % a.entry_pair, "0x%08x" % a.entry_pair)
+    held = re.search(r"=\s*([0-9a-f]{8})", out)
+    held = held.group(1) if held else None
+    for line in out.splitlines():
+        if line.strip():
+            print("  " + line.strip())
+    if rc == 3:
+        print("\nentry    UNREAD -- the aim guard failed, so this says nothing about the cell.")
+        print("         Pass --entry-pair with the words at +8 and +12.")
+        return 3
+    if held is None:
+        return 4
+    heldv = int(held, 16)
+    if heldv != a.entry_pair:
+        print("\nentry    held 0x%08x, and THIS CALL HAS STORED 0x%08x OVER IT." % (heldv,
+                                                                                    a.entry_pair))
+        print("         A read stores under the write patch, and the word it stores here is the")
+        print("         stock #UD raiser, so the opcode is no longer aimed at whatever it held.")
+        if a.engine is not None and heldv == a.engine:
+            print("         It was ARMED at 0x%08x. Point it back with `arm`, which verifies first."
+                  % a.engine)
+            return 0
+        print("         Re-aim it with `arm` once you know the payload is in place.")
+        return 1
+    print("\nentry    holds 0x%08x, the stock #UD raiser, so the opcode is not armed."
+          % a.entry_pair)
+    if a.engine is not None:
+        print("         Not 0x%08x, the payload base you named." % a.engine)
+    return 1
+
+
+def cmd_verify(a):
+    rows = manifest(a.payload)
+    by = {addr: word for addr, word, _ in rows}
+    ops = os.path.join(a.workdir, "verify-ops.txt")
+    with open(ops, "w") as f:
+        f.write("# verify %d words, probe == expect, nothing is changed\n" % len(rows))
+        for addr, word, _ in rows:
+            p8, p12 = pair(by, addr)
+            f.write("get 0x%06x 0x%08x 0x%08x 0x%08x 0x%08x\n" % (addr, word, word, p8, p12))
+    long = [l for l in open(ops) if not l.startswith("#") and len(l.rstrip()) > 71]
+    if long:
+        die("%d op line(s) exceed the driver's 71-character buffer -- a longer line is REFUSED "
+            "and a refused batch is not a verification" % len(long))
+    print("verifying %d words, 0x%06x-0x%06x" % (len(rows), rows[0][0], rows[-1][0]))
+    rc, out = cms_word(a, "batch", ops)
+    bad = [l.strip() for l in out.splitlines()
+           if "BUT THE EXPECTED WORD WAS" in l or "NOT CERTIFIED after" in l]
+    for l in bad:
+        print("  " + l)
+    # ONE SUMMARY FORM, and the second was a form nothing prints. Both of the driver's routes
+    # emit `batch: N ops, M failed`; `seq:` was the per-op route's name before a rename and the
+    # fallback outlived it, so a run that printed no tally at all would have been read against a
+    # pattern no version of the driver emits. Matching the live form is what keeps a complete run
+    # from reading as an incomplete one.
+    done = re.search(r"batch: (\d+) ops, (\d+) failed", out)
+    if not done:
+        print(out, file=sys.stderr)
+        die("the batch printed no completion line, so an unknown number of words went unread")
+    ran, failed = int(done.group(1)), int(done.group(2))
+    if ran != len(rows):
+        die("the batch ran %d ops against %d manifest words -- incomplete is not clean"
+            % (ran, len(rows)))
+    print("%d of %d words match the manifest, %d not clean" % (ran - failed, len(rows), failed))
+    return 0 if failed == 0 else 1
+
+
+def probe_batch(a, want, aim, tag):
+    """One batch of non-destructive reads. want: {addr: expected}; aim: {addr: (+8, +12)}.
+
+    Returns ({addr: content}, raw output). A cell appears in the result ONLY if its line carried
+    a content field -- a NOT CERTIFIED line reports an EAX, but the driver's own text says that
+    says nothing about the cell, because the aim may have landed elsewhere. Reading it anyway is
+    the error the guard exists to prevent, so those cells are simply absent here.
+    """
+    ops = os.path.join(a.workdir, "probe-%s.txt" % tag)
+    with open(ops, "w") as f:
+        f.write("# probe %d words, probe == expect, nothing is changed\n" % len(want))
+        for addr in sorted(want):
+            p8, p12 = aim.get(addr, (0, 0))
+            f.write("get 0x%06x 0x%08x 0x%08x 0x%08x 0x%08x\n"
+                    % (addr, want[addr], want[addr], p8, p12))
+    rc, out = cms_word(a, "batch", ops)
+    held = {}
+    for line in out.splitlines():
+        m = re.search(r"get\s+([0-9a-f]{6,8})\s*=\s*([0-9a-f]{8})", line)
+        if m:
+            held[int(m.group(1), 16)] = int(m.group(2), 16)
+    return held, out
+
+
+def probe_region(a, rows, passes=4):
+    """{addr: word} as the PART holds it, iterating until no further cell becomes readable.
+
+    WHY PLANT CANNOT TRUST THE MANIFEST'S PRE COLUMN. That column is a claim about a part, not a
+    fact about the file, and it goes stale the moment anything touches the region -- a previous
+    plant, a failed plant, or a reboot. The primitive certifies a write against the caller's claim
+    about the target AND about the words at +8 and +12, so a stale claim cannot certify and each
+    retry stores its own probe, which once put `5a5a5a5a` into two cells of this engine,
+    because the aim guard was given the manifest's WORDS where the region still held pre-values.
+
+    WHY IT ITERATES. A cell's readability depends on its NEIGHBORS: the aim guard compares the
+    words at +8 and +12, so a cell whose neighbor is wrong reports no content even when the cell
+    itself is fine. On this engine two bad words made three good ones unreadable, and re-probing
+    those three together left one still unread, because its own neighbor was among the three. Each
+    pass aims with everything learned so far, so the readable frontier advances until it stops.
+
+    A NOT CERTIFIED line carries an EAX, and the driver's own text says that value says nothing
+    about the cell, because the aim may have landed somewhere else. Those cells stay absent rather
+    than being filled in from it.
+    """
+    words = {addr: word for addr, word, _ in rows}
+    held, out, want = {}, "", dict(words)
+    for n in range(1, passes + 1):
+        aim = {addr: (held.get(addr + 8, words.get(addr + 8, 0)),
+                      held.get(addr + 12, words.get(addr + 12, 0))) for addr in want}
+        got, o = probe_batch(a, want, aim, "p%d" % n)
+        held.update(got)
+        out += o
+        want = {addr: words[addr] for addr in words if addr not in held}
+        if not want:
+            break
+        if not got:
+            print("  pass %d read no new cell, so %d stay unknown" % (n, len(want)))
+            break
+        print("  pass %d: %d of %d cells read, %d still unread"
+              % (n, len(held), len(words), len(want)))
+    return held, out
+
+
+def cmd_plant(a):
+    """Plant every manifest word, as batches rather than one call per word.
+
+    A write per word is 274 SSH round trips for this engine -- tens of minutes, and a window in
+    which anything else touching the part interleaves with a half-planted region.
+    """
+    rows = manifest(a.payload)
+    print("reading the region as it stands, because a plant's claim is about the PART")
+    held, out = probe_region(a, rows)
+    missing = [addr for addr, _, _ in rows if addr not in held]
+    if missing:
+        # The batch output was captured; print its tail rather than discarding the one thing
+        # that says WHY nothing parsed.
+        print("--- last lines of the probe batch ---", file=sys.stderr)
+        for line in out.splitlines()[-6:]:
+            print("  " + line[:200], file=sys.stderr)
+        die("%d of %d cells did not report their content, so their claims would be guesses "
+            "(first: 0x%06x)" % (len(missing), len(rows), missing[0]))
+    todo = [(addr, word) for addr, word, _ in rows if held[addr] != word]
+    print("%d of %d words already hold the payload; %d to write"
+          % (len(rows) - len(todo), len(rows), len(todo)))
+    if not todo:
+        return 0
+    ops = os.path.join(a.workdir, "plant-ops.txt")
+    with open(ops, "w") as f:
+        f.write("# plant %d words, claims read from the part\n" % len(todo))
+        for addr, word in todo:
+            f.write("put 0x%06x 0x%08x 0x%08x 0x%08x 0x%08x\n"
+                    % (addr, word, held[addr], held.get(addr + 8, 0), held.get(addr + 12, 0)))
+    long = [l for l in open(ops) if not l.startswith("#") and len(l.rstrip()) > 71]
+    if long:
+        die("%d op line(s) exceed the driver's 71-character buffer -- a longer line is REFUSED, "
+            "and a refused plant followed by an entry write is how a core stops" % len(long))
+    rc, out = cms_word(a, "batch", ops)
+    bad = [l.strip() for l in out.splitlines() if "REFUSED" in l or "FAILED" in l]
+    for l in bad[:6]:
+        print("  " + l[:200])
+    if len(bad) > 6:
+        print("  ... and %d more" % (len(bad) - 6))
+    done = re.search(r"batch: (\d+) ops, (\d+) failed", out)
+    if not done:
+        print(out[-2000:], file=sys.stderr)
+        die("the batch printed no completion line, so an unknown number of words went unwritten")
+    ran, failed = int(done.group(1)), int(done.group(2))
+    if ran != len(todo):
+        die("the batch ran %d ops against %d words to write -- incomplete is not planted"
+            % (ran, len(todo)))
+    print("%d written, %d refused of %d" % (ran - failed, failed, len(todo)))
+    if failed:
+        print("A REFUSED WRITE IS NOT NECESSARILY AN UNCHANGED CELL: the primitive stores before")
+        print("it checks the claim. `verify` settles the region; `arm` runs it and refuses on one")
+        print("bad word. Re-running `plant` re-reads the region, so a retry is safe.")
+    return 0 if failed == 0 else 1
+
+
+def cmd_arm(a):
+    """Point the opcode at the verified payload. ONE store, and the payload is verified first.
+
+    THE ORDER IS THE SAFETY PROPERTY: `verify` settles every word of the payload region against the
+    manifest and a single bad word refuses to move the entry, because executing a partly-planted
+    region is how a core stops. There is no `--force`. "Settles" is the exact word -- verifying
+    repairs a cell that merely held the wrong word, because the probe IS the manifest's word, so
+    this refuses on a bad word it is the first to see and a hand-run `verify` beforehand will have
+    already fixed it. A cell the primitive cannot WRITE is not repaired by being probed, so its
+    mismatch should survive into the next pass and still refuse -- that follows from the mechanism
+    and was not measured. See the tool header.
+
+    IT DOES NOT PROBE THE ENTRY -- see `store_entry`. The old shape read the entry to learn the
+    claim, which stored `--entry-pair` into the decode-table entry as a side effect of asking. That
+    was harmless here only by coincidence: the default pair is 0x00101228, the same word the stock
+    entry already holds for the `0f` undefined-opcode run, so the probe happened to change nothing.
+    With any other pair it aimed the opcode at that word for the gap between the two calls.
+    """
+    entry = entry_for(a.opcode, a.entry)
+    if a.engine is None:
+        die("--engine is required: the word to write into the entry, which is the payload's base "
+            "address (the lowest address in the manifest)")
+    print("verifying the payload before the entry moves")
+    if cmd_verify(a) != 0:
+        die("the payload does not match its manifest, so the entry is NOT being written. "
+            "Executing a partly-planted region is how a core stop happens.")
+    rc, was, out = store_entry(a, entry, a.engine, a.engine)
+    if rc == 3 or was is None:
+        for line in out.splitlines():
+            if line.strip():
+                print("  " + line.strip())
+        print("\nentry    NOT WRITTEN as far as this tool can tell -- the aim guard failed, so the")
+        print("         store named another line. The opcode is NOT armed. Pass --entry-pair with")
+        print("         the words at +8 and +12.")
+        return rc or 4
+    if was == a.engine:
+        print("entry    0x%06x already held 0x%08x -- nothing moved" % (entry, a.engine))
+    else:
+        print("entry    0x%06x held 0x%08x, now holds 0x%08x" % (entry, was, a.engine))
+    print("\nopcode %s now reaches the payload." % a.opcode)
+    print("To put it back:")
+    print("  install-insn remove --opcode %s --stock 0x%08x" % (a.opcode, was))
+    return 0
+
+
+def cmd_remove(a):
+    """Put the stock word back. ONE store, and it cannot fail for a claim reason.
+
+    A REMOVAL IS A STORE WHOSE POSTCONDITION IS WHAT THE CELL HOLDS, so there is nothing for a
+    claim to gate -- see `store_entry`. The old shape probed the entry first and that probe, not the
+    write, was what disarmed the opcode; the write then compared a claim the probe had already
+    invalidated and printed `REFUSED` with the removal complete. Worse, the driver's refusal line
+    ends in advice to put the displaced word back, which on this path would point the opcode at the
+    payload again, so these callers read the line rather than echoing it.
+
+    The payload stays in RAM and is harmless there with nothing pointing at it. A reboot clears it
+    along with the entry -- CMS reloads its image from flash -- and a power cycle clears it whatever
+    else happens.
+    """
+    entry = entry_for(a.opcode, a.entry)
+    if a.stock is None:
+        die("--stock is required: the word the entry held before it was armed. 'arm' prints the "
+            "exact remove line, and 'status' prints what the entry holds now.")
+    rc, was, out = store_entry(a, entry, a.stock, a.stock)
+    if rc == 3 or was is None:
+        for line in out.splitlines():
+            if line.strip():
+                print("  " + line.strip())
+        print("\nentry    NOT WRITTEN as far as this tool can tell -- the aim guard failed, so the")
+        print("         store named another line. ASSUME THE OPCODE IS STILL ARMED. Pass")
+        print("         --entry-pair with the words at +8 and +12.")
+        return rc or 4
+    if was == a.stock:
+        print("entry    0x%06x already held 0x%08x -- nothing moved" % (entry, a.stock))
+    else:
+        print("entry    0x%06x held 0x%08x, now holds 0x%08x" % (entry, was, a.stock))
+    print("\nopcode %s raises #UD again. The payload is still in RAM and harmless there; "
+          "a power cycle clears it." % a.opcode)
+    return 0
+
+
+def cmd_install(a):
+    for step, fn in (("plant", cmd_plant), ("arm", cmd_arm)):
+        print("=== %s" % step)
+        rc = fn(a)
+        if rc != 0:
+            die("%s did not complete, so the remaining steps were not run" % step)
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="install-insn",
+        description="Give a live Transmeta CPU a new x86 instruction at runtime.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__[__doc__.index("    install-insn status"):])
+    p.add_argument("command",
+                   choices=["status", "plant", "verify", "arm", "remove", "install"])
+    p.add_argument("--opcode", help="hex opcode bytes, e.g. 0f37")
+    p.add_argument("--payload", help="a payload manifest: STEP ADDRESS WORD PRE per line")
+    p.add_argument("--engine", type=lambda s: int(s, 16),
+                   help="the word to put in the entry; the payload's base address "
+                        "(default: the manifest's lowest address)")
+    p.add_argument("--entry", type=lambda s: int(s, 16),
+                   help="the decode-table entry address, overriding the opcode computation")
+    p.add_argument("--entry-pair", type=lambda s: int(s, 16), default=0x00101228,
+                   help="the words at entry+8 and entry+12, the aim guard "
+                        "(default 0x00101228, correct for the 0f undefined-opcode run)")
+    p.add_argument("--stock", type=lambda s: int(s, 16),
+                   help="for 'remove': the word the entry held before arming")
+    p.add_argument("--part", help="DUT name, default tm5900")  # release-allow: lab-host (product model)
+    p.add_argument("--track", help="lock holder name")
+    p.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"),
+                   help="where generated op files are written")
+    a = p.parse_args()
+
+    need = {"status": ["opcode"], "plant": ["payload"], "verify": ["payload"],
+            "arm": ["opcode", "payload"], "remove": ["opcode"],
+            "install": ["opcode", "payload"]}[a.command]
+    for k in need:
+        if getattr(a, k) is None:
+            die("%s needs --%s" % (a.command, k))
+    # THE SIBLING FIRST, because it does not depend on the payload and the payload read can fail.
+    # Ordered after it, a malformed manifest died with `holds no payload rows` while the tool this
+    # one executes was absent -- so a reader fixed the payload and met the real problem second.
+    if not os.path.exists(CMSMEM):
+        die("cms-mem.sh is not beside this tool at %s" % CMSMEM)
+    if a.payload and a.engine is None:
+        a.engine = manifest(a.payload)[0][0]
+
+    return {"status": cmd_status, "plant": cmd_plant, "verify": cmd_verify,
+            "arm": cmd_arm, "remove": cmd_remove, "install": cmd_install}[a.command](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

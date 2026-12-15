@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""cms-patch -- derive the one-word store behind each published demo from a CMS image.
+
+Each demo rewrites one word of the firmware's own dispatch so that an ordinary program sees
+something false: a multiply that subtracts, an addition that returns zero, a CPU that calls
+itself an Intel. The word is never invented -- it is one the image already holds somewhere else --
+so this reads it out of the image you supply and prints the store.
+
+EVERY ADDRESS CARRIES A CONTENT CHECK IT HAS TO PASS, and the checks are the point rather than the
+build string. These addresses are 4.5.2's, and they are not build-invariant: on a 4.4.1 image
+`0x191dc0` reads `00000000 00000000 00000062 00000000` with no vendor string in it and `0x18d100`
+holds no handler word at all. An address asserted from a build stamp would emit a plausible store
+into unrelated data, so each patch states a property its own structure must have -- a vendor string
+that spells `GenuineTMx86`, a dispatch entry that reads the undefined-opcode raiser, a replacement
+sharing its target's tag -- and a patch is refused when the property does not hold.
+
+WHAT IT DOES NOT DO: it writes nothing and it touches no hardware. Installing a store needs the
+`CPUID` write primitive, which `cms-mem.c` beside this file is.
+
+    python3 tools/cms-patch cms.image                 every patch this image supports
+    python3 tools/cms-patch cms.image --patch intel    one of them
+    python3 tools/cms-patch cms.image --json           the same, machine-readable
+"""
+import argparse
+import json
+import os
+import struct
+import sys
+
+
+# NO DECODE, SO NO DECODE BOUNDS. Every address here is read as a word, and these images are
+# padded so that a file offset IS its address, which is the convention the disassembler uses too.
+# Reading them through the disassembler would ask for a build's code and data starts that nothing
+# here needs, and would refuse an image whose build it cannot name though its words are perfectly
+# readable -- which is the state the 4.5.2 extracts are in.
+
+# The interpreter's dispatch, one word per x86 opcode byte, two tables deep. Row 2 serves the
+# one-byte opcodes a 32-bit program reaches with an addr16 prefix and row 7 the two-byte `0f xx`
+# forms; row 3 is where a replacement with a matching tag comes from.
+# Row 2 is read for the cross-row check below rather than patched: no patch here targets it, and
+# the check needs both rows to compare them.
+ROW2 = 0x18d0f4            # entry 0x00; entry 0x03 (ADD r32,r/m32) is at 0x18d100
+ROW3 = 0x18d4f4            # entry 0x00; entry 0x2b (SUB r32,r/m32) is at 0x18d5a0
+TWOBYTE = 0x18e4f4         # entry 0x00; `0f 27` is at 0x18e590, `0f 37` at 0x18e5d0, `0f af` at 0x18e7b0
+VENDOR = 0x191dc0          # max leaf, then the vendor string in EBX, ECX, EDX order
+UD_RAISER = 0x00101228     # what an undefined two-byte opcode's entry holds in stock firmware
+
+
+class Image:
+    """The bytes, with the padded-offset convention asserted rather than assumed."""
+
+    def __init__(self, path):
+        self.path = path
+        self.data = open(path, "rb").read()
+        self.name = os.path.basename(path)
+
+    def word(self, addr):
+        if addr + 4 > len(self.data):
+            raise SystemExit("cms-patch: %s is %d bytes and 0x%06x lies past its end; these images "
+                             "are padded so that a file offset is its address, and a shorter file "
+                             "is a different packing" % (self.name, len(self.data), addr))
+        return struct.unpack_from("<I", self.data, addr)[0]
+
+
+def word(img, addr):
+    return img.word(addr)
+
+
+def quad(img, addr):
+    return [word(img, addr + 4 * i) for i in range(4)]
+
+
+def tag(w):
+    """The low three bits, which are two fields rather than one.
+
+    Bits 1:0 decide how the ModRM byte is consumed -- 0 no operand, 1 the 16-bit addressing table,
+    2 the 32-bit one, 3 occurring in none of the 2,048 entries.  Bit 2 is a LOCK-legality flag, set
+    on exactly the opcode bytes a LOCK prefix may precede and on the prefix bytes that may stand
+    between LOCK and its opcode; the dispatcher raises #UD when a LOCK-prefixed opcode has it clear.
+    A REPLACEMENT MUST SHARE BOTH, or the handler reads a different number of operand bytes, or the
+    patched opcode changes whether `lock` faults on it.  Both halves of every published swap carry 2
+    in all three bits.
+    """
+    return w & 7
+
+
+ALU_SAMPLE = (0x01, 0x03, 0x0b, 0x21, 0x23, 0x29, 0x2b, 0x31, 0x33, 0x39, 0x3b)
+
+
+def rows_agree(img):
+    """Row 3's entry is row 2's plus one, across the arithmetic opcodes, or the bases are wrong.
+
+    THE ROW BASES REST ON ONE ADDRESS EACH, so they get a check of their own. The same x86 opcode
+    in the two rows names the same handler with a different tag -- row 3 = row 2 + 1 on all eleven
+    arithmetic entries sampled -- and shifting either base by one entry breaks that by tens of
+    thousands rather than by one.
+
+    WHAT IT DOES NOT CATCH, stated because the check would otherwise read as more than it is: both
+    bases shifted by the SAME amount, which moves the two rows together and leaves the relation
+    intact. Nothing structural here sees that, and the addresses this emits would be wrong by that
+    shift.
+    """
+    for op in ALU_SAMPLE:
+        a, b = word(img, ROW2 + 4 * op), word(img, ROW3 + 4 * op)
+        if b - a != 1:
+            return ("row 3's entry 0x%02x is 0x%08x where row 2's is 0x%08x, a difference of %d "
+                    "rather than the 1 that the same handler under two tags gives, so one of the "
+                    "two row bases is not where this reads it" % (op, b, a, b - a))
+    return None
+
+
+def patch_swap(img, name, shows, target_addr, target_what, source_addr, source_what):
+    """One dispatch entry pointed at a handler the image already names elsewhere."""
+    # THE BASES FIRST, THEN THE PAIR. Ordered after the tag check, a shifted row 3 was caught by
+    # the tag mismatch instead and this check never ran -- so only one of the two bases had a
+    # demonstrated guard of its own.
+    rows = rows_agree(img)
+    if rows:
+        return None, rows
+    have, give = word(img, target_addr), word(img, source_addr)
+    if have == give:
+        return None, ("%s and %s hold the same word 0x%08x, so this image's dispatch does not "
+                      "separate the two handlers" % (target_what, source_what, have))
+    if tag(have) != tag(give):
+        return None, ("%s carries tag %d and %s carries tag %d; a replacement with a different tag "
+                      "consumes the ModRM byte differently"
+                      % (target_what, tag(have), source_what, tag(give)))
+    return {"patch": name, "shows": shows,
+            "stores": [{"address": target_addr, "stock": have, "write": give,
+                        "source": source_addr, "source_is": source_what}],
+            "checked": "the two entries differ and both carry tag %d" % tag(have)}, None
+
+
+def patch_intel(img):
+    """Leaf 0's vendor string, two words of it, so `cpuid` names the part an Intel."""
+    leaf, ebx, ecx, edx = quad(img, VENDOR)
+    spelled = struct.pack("<III", ebx, edx, ecx).decode("latin-1")
+    if spelled != "GenuineTMx86":
+        return None, ("the three words at 0x%06x spell %r in EBX, EDX, ECX order, not "
+                      "'GenuineTMx86', so this is not the live vendor entry" % (VENDOR, spelled))
+    want = struct.unpack("<II", b"ntelineI")
+    return {"patch": "intel", "shows": "vendor_id: GenuineIntel",
+            "stores": [{"address": VENDOR + 8, "stock": ecx, "write": want[0],
+                        "source": None, "source_is": "the ASCII 'ntel'"},
+                       {"address": VENDOR + 12, "stock": edx, "write": want[1],
+                        "source": None, "source_is": "the ASCII 'ineI'"}],
+            "checked": "the entry spells 'GenuineTMx86' and leaf 0 reports max leaf %d" % leaf}, None
+
+
+def patch_bf(img, opcode=0x27):
+    """One two-byte opcode pointed at a planted handler, which is what carries the interpreter."""
+    entry = TWOBYTE + 4 * opcode
+    have = word(img, entry)
+    defined = word(img, TWOBYTE + 4 * 0x77)
+    if have != UD_RAISER:
+        return None, ("0x%06x holds 0x%08x where an undefined opcode's entry holds 0x%08x, so "
+                      "`0f %02x` is not free in this image" % (entry, have, UD_RAISER, opcode))
+    if defined == UD_RAISER:
+        return None, ("`0f 77` reads the undefined-opcode raiser too, so every entry in this table "
+                      "holds one word and the address is not a dispatch")
+    return {"patch": "bf", "shows": "an undefined opcode runs a program of your choosing",
+            "stores": [{"address": entry, "stock": have, "write": None,
+                        "source": None,
+                        "source_is": "the base of a handler you plant; build-payload makes one"}],
+            "checked": "the entry reads the undefined-opcode raiser 0x%08x while `0f 77` reads "
+                       "0x%08x, so the table dispatches" % (UD_RAISER, defined)}, None
+
+
+def patches(img):
+    """[(record, refusal)] for every patch, in the order the chapters present them."""
+    out = []
+    out.append(patch_swap(img, "opcode-swap", "1 * 1 = 0, 2 * 2 = 0, 100 * 100 = 0",
+                        TWOBYTE + 4 * 0xaf, "`0f af` IMUL r32,r/m32",
+                        ROW3 + 4 * 0x2b, "row 3's SUB r32,r/m32"))
+    out.append(patch_intel(img))
+    out.append(patch_bf(img))
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="cms-patch", description=__doc__.splitlines()[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image")
+    ap.add_argument("--patch", help="just this one")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    img = Image(a.image)
+    # ONE PASS. Each check reads the image, so computing the list three times tripled the reads
+    # and, worse, let the records and the refusals disagree if anything underneath changed.
+    found = patches(img)
+    records = [r for r, _e in found if r and (a.patch is None or r["patch"] == a.patch)]
+    refusals = [e for _r, e in found if e]
+    if a.json:
+        print(json.dumps(records, indent=1))
+    else:
+        for r in records:
+            print("%s -- %s" % (r["patch"], r["shows"]))
+            for st in r["stores"]:
+                w = "a handler you plant" if st["write"] is None else "0x%08x" % st["write"]
+                print("    write 0x%06x <- %-20s (stock 0x%08x, %s)"
+                      % (st["address"], w, st["stock"], st["source_is"]))
+            print("    checked: %s" % r["checked"])
+    for e in refusals:
+        sys.stderr.write("cms-patch: refused -- %s\n" % e)
+    if not records:
+        sys.stderr.write("cms-patch: no patch's structure checks out in %s. These addresses are 4.5.2's "
+                         "and they are not build-invariant, so an image of another build is "
+                         "refused rather than guessed at.\n" % os.path.basename(a.image))
+        return 1
+    return 1 if refusals else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

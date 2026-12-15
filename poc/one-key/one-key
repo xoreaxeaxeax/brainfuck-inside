@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Find the firmware-update signing key in a CMS image and compare it across images.
+
+Every CMS build verifies a firmware update with DSA over SHA-1, against a public
+key stored in the image itself. This locates that key structurally, re-derives
+the DSA group relations from the bytes it read, and -- given two or more images
+-- reports whether the four parameters are the same key.
+
+HOW THE KEY IS LOCATED. Not by address: the builds put it in different places.
+CMS stores a bignum as a 16-byte descriptor {alloc, len, sign, data}, with `len`
+and `alloc` counted in 32-bit little-endian limbs and `data` pointing at the
+limbs, least-significant limb first. A DSA public key is four of those in one
+table, with the limb counts FIPS 186 prescribes -- 160-bit q beside a p, g and y
+of one larger size -- whose limb regions tile contiguously. The 160-bit
+descriptor is the anchor, the table shape confirms it, and the arithmetic
+decides: p and q prime, q dividing p-1, and g of order q modulo p do not hold
+for arbitrary bytes, and hold under one limb order only.
+
+IMAGE ADDRESSES. `data` is a load address, not a file offset, so an image stored
+without its leading padding needs the load base subtracted. The base is not
+asked for and not guessed: it is solved out of the table's own geometry, because
+the limb regions and the descriptor table are adjacent, and it then has to make
+the group relations hold. Every address printed is a load address; subtract the
+image base on the same run's header line for a file offset.
+
+Standard library only. Nothing is written, nothing is sent anywhere, and the
+images are opened read-only.
+"""
+import argparse
+import random
+import struct
+import sys
+
+# FIPS 186 pairs a 160, 224 or 256-bit q with a 1024, 2048 or 3072-bit p. Limb
+# counts, not bit counts, because that is what the descriptor stores.
+Q_LIMBS = (5, 7, 8)
+P_LIMBS = (32, 64, 96)
+NAMES = ("p", "q", "g", "y")
+DESC = 16          # bytes per bignum descriptor
+MR_ROUNDS = 40     # Miller-Rabin rounds, same count for every run
+
+
+def is_prime(n, rounds=MR_ROUNDS):
+    """Miller-Rabin with a fixed seed, so two runs of this script agree."""
+    if n < 2:
+        return False
+    for small in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % small == 0:
+            return n == small
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    rng = random.Random(0)
+    for _ in range(rounds):
+        a = rng.randrange(2, n - 1)
+        x = pow(a, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = x * x % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def descriptors(img, table):
+    """The four {alloc, len, sign, data} records at `table`, or None."""
+    if table < 0 or table + 4 * DESC > len(img):
+        return None
+    recs = []
+    for k in range(4):
+        alloc, length, sign, data = struct.unpack_from("<4I", img, table + DESC * k)
+        if alloc != length or sign != 1:
+            return None
+        recs.append((length, data))
+    return recs
+
+
+def shaped(recs):
+    """True when the four limb counts are a DSA public key's: q small, p, g, y equal."""
+    counts = [n for n, _ in recs]
+    if counts[1] not in Q_LIMBS:
+        return False
+    big = [counts[0], counts[2], counts[3]]
+    return big[0] in P_LIMBS and big[1] == big[0] and big[2] == big[0]
+
+
+def tiles(recs):
+    """True when each value's limbs end where the next value's limbs begin."""
+    return all(recs[k][1] + 4 * recs[k][0] == recs[k + 1][1] for k in range(3))
+
+
+def bases(recs, table):
+    """Candidate image load bases, from where the limb regions sit against the table.
+
+    The limb regions abut the descriptor table on one side or the other, so the
+    table's file offset and a value's address together fix the base. Zero is
+    included for an image already stored at its load address.
+    """
+    first, last = recs[0][1], recs[3][1] + 4 * recs[3][0]
+    out = []
+    for cand in (last - table, first - (table + 4 * DESC), 0):
+        if cand >= 0 and cand not in out:
+            out.append(cand)
+    return out
+
+
+def read_values(img, recs, base):
+    """The four bignums, or None if any limb region falls outside the image."""
+    values = []
+    for length, data in recs:
+        off = data - base
+        if off < 0 or off + 4 * length > len(img):
+            return None
+        values.append(int.from_bytes(img[off:off + 4 * length], "little"))
+    return values
+
+
+def group_checks(values):
+    """The DSA relations that no arbitrary byte run satisfies."""
+    p, q, g, y = values
+    return [("p prime", is_prime(p)),
+            ("q prime", is_prime(q)),
+            ("q divides p-1", q > 1 and (p - 1) % q == 0),
+            ("1 < g < p", 1 < g < p),
+            ("g^q mod p == 1", 1 < g < p and pow(g, q, p) == 1),
+            ("1 < y < p", 1 < y < p)]
+
+
+def anchors(img):
+    """Every offset that could start a key table, keyed on the 160-bit descriptor.
+
+    q is the second of the four descriptors in every build seen, so a q-shaped
+    descriptor at `at` puts the table one descriptor earlier.
+    """
+    seen = set()
+    for n in Q_LIMBS:
+        pat = struct.pack("<3I", n, n, 1)
+        at = img.find(pat)
+        while at >= 0:
+            if at % 4 == 0 and at >= DESC:
+                seen.add(at - DESC)
+            at = img.find(pat, at + 1)
+    return sorted(seen)
+
+
+def find_keys(img):
+    """Every key in `img` as (table, base, recs, values, checks), plus a reject count."""
+    hits, rejected = [], 0
+    for table in anchors(img):
+        recs = descriptors(img, table)
+        if recs is None or not shaped(recs) or not tiles(recs):
+            continue
+        for base in bases(recs, table):
+            values = read_values(img, recs, base)
+            if values is None:
+                continue
+            checks = group_checks(values)
+            if all(ok for _, ok in checks):
+                hits.append((table, base, recs, values, checks))
+                break
+            rejected += 1
+    return hits, rejected
+
+
+def report(path, img):
+    """Print one image's key. Returns the four values, or None if there is no key."""
+    hits, rejected = find_keys(img)
+    print(path)
+    if not hits:
+        if rejected:
+            print("  no key found: %d key-shaped descriptor table(s), none whose "
+                  "values are a DSA group" % rejected)
+        else:
+            print("  no key found: no key-shaped descriptor table in this image")
+        return None
+    if len(hits) > 1:
+        print("  %d keys in this image; the first is used for comparison" % len(hits))
+    for table, base, recs, values, checks in hits:
+        print("  descriptor table at 0x%06x, image base 0x%06x" % (table + base, base))
+        for name, (length, data), v in zip(NAMES, recs, values):
+            print("  %s  at 0x%06x  %4d bits" % (name, data, v.bit_length()))
+            print("     0x%x" % v)
+        print("  group relations: %s" % ", ".join(
+            "%s %s" % (label, "yes" if ok else "NO") for label, ok in checks))
+    return hits[0][3]
+
+
+def compare(keys):
+    """Print whether the images agree on each parameter. Returns True when they do."""
+    print("%d images carry a key; comparing the four parameters" % len(keys))
+    agree = True
+    for idx, name in enumerate(NAMES):
+        groups = {}
+        for path, values in keys:
+            groups.setdefault(values[idx], []).append(path)
+        if len(groups) == 1:
+            print("  %s  identical in all %d" % (name, len(keys)))
+            continue
+        agree = False
+        print("  %s  DIFFERS: %d distinct values" % (name, len(groups)))
+        for v, paths in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+            print("     0x%x" % v)
+            for path in paths:
+                print("       %s" % path)
+    if agree:
+        print("one key: a container signed against it verifies on every image above")
+    return agree
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="one-key",
+        description="Locate the CMS firmware-update DSA public key in each image "
+                    "given and report whether the images share one key.",
+        epilog="Exit status 0 when every image yielded a key and the four "
+               "parameters agree; non-zero otherwise. Nothing is written and "
+               "nothing is sent anywhere; the images are opened read-only.")
+    ap.add_argument("image", nargs="+",
+                    help="a CMS image, with or without its leading load padding")
+    args = ap.parse_args()
+
+    keys, keyless, unreadable = [], [], []
+    for path in args.image:
+        try:
+            with open(path, "rb") as fh:
+                img = fh.read()
+        except OSError as exc:
+            sys.stdout.flush()
+            print("%s\n  cannot read: %s" % (path, exc.strerror), file=sys.stderr)
+            unreadable.append(path)
+            continue
+        values = report(path, img)
+        print()
+        if values is None:
+            keyless.append(path)
+        else:
+            keys.append((path, values))
+
+    status = 0
+    if len(keys) > 1 and not compare(keys):
+        status = 1
+    total = len(args.image)
+    sys.stdout.flush()
+    if keyless:
+        print("no key found in %d of %d image(s): %s"
+              % (len(keyless), total, ", ".join(keyless)), file=sys.stderr)
+        status = 1
+    if unreadable:
+        print("could not read %d of %d image(s): %s"
+              % (len(unreadable), total, ", ".join(unreadable)), file=sys.stderr)
+        status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

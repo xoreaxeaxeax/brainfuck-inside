@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Show that the firmware verifier hashes one buffer and the programmer re-reads it.
+
+Code Morphing Software (CMS) verifies a firmware update by hashing the host's
+payload buffer and checking a DSA signature over the digest. The routine that
+afterwards programs flash reads its source bytes AGAIN, and on the update path
+that second read goes to guest memory rather than to a CMS-side copy. Two
+independent reads of memory the guest owns, with the signature check between
+them, and nothing re-validating afterwards.
+
+This locates both reads in an image you supply and reports which caller sends
+the programmer to guest memory. It opens the image read-only, touches no
+hardware and sends nothing anywhere.
+
+WHAT MAKES THE SECOND READ GUEST MEMORY. A CMS memory access carries a selector
+naming its address space, and selector 48 is the x86 guest's. The programmer's
+source read exists at two sites a few bundles apart -- one through selector 20,
+CMS's own space, and one through selector 48 -- and a branch on its first
+argument chooses between them. The argument is not a constant in the routine, so
+this reads both call sites to see which value each passes.
+
+WHAT THIS DOES NOT SHOW. That the bytes programmed are the same bytes hashed.
+The programmer's source cursor and limit both arrive from its caller, through a
+loop this does not trace, so three outcomes remain open: the same range (a clean
+time-of-check/time-of-use gap on signed content), a superset (bytes programmed
+that were never hashed, which needs no race at all), or a CMS-staged copy (no
+window, and the finding collapses). The hardware half is separate and is in the
+chapter: on one unit a bus-master write arriving at the window's start changed
+the verdict in five trials of five, and one arriving 93 ms or more in changed it
+in none of twenty.
+
+Standard library only.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+GUEST_SEL = 48           # the x86 guest's address space
+CMS_SEL = 20             # CMS's own
+# The three routines the window is made of, by the names the chapters use. An
+# address is a starting point for the walk and not an assertion: every site this
+# reports is found by disassembling from here and matching the selector, so a
+# build that moved the code reports no sites rather than the wrong ones.
+ROUTINES = (
+    ("sha1_hash_buffer", 0x0ab360, 0x0ab500, "hashes the payload buffer"),
+    ("flash_page_program", 0x0ac0c0, 0x0ac180, "programs one flash page"),
+)
+# THE RANGE HAS TO COVER THE SETTER, NOT JUST THE CALL. The chapters cite the
+# update path's site as 0x0aca70, which is where the `call` is -- not where the
+# routine starts -- so a window opening there held the call and none of its
+# argument setup, and the walk below found nothing to resolve. Each range here
+# opens far enough back to hold the block the call sits in.
+CALLERS = (
+    ("the update path", 0x0ac9e0, 0x0aca78, "region_program_record's call at 0x0aca70"),
+    ("the PTT and erase path", 0x0aeb00, 0x0aeb78, "sub_0ae8d0's call at 0x0aeb70"),
+)
+DIS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "cms-dis")
+
+
+def disassemble(image, lo, hi):
+    """The disassembler's own lines for [lo, hi), or exit saying why not."""
+    tool = os.path.normpath(DIS)
+    if not os.path.exists(tool):
+        sys.exit("toctou-window: the published disassembler is not at %s" % tool)
+    run = subprocess.run([sys.executable, tool, image, "0x%x-0x%x" % (lo, hi)],
+                         capture_output=True, text=True)
+    if run.returncode != 0:
+        sys.exit("toctou-window: cms-dis exited %d on %s: %s"
+                 % (run.returncode, image, run.stderr.strip()[:200]))
+    return run.stdout.splitlines()
+
+
+def loads(lines, sel):
+    """[(address, text)] for every load in `lines` through selector `sel`."""
+    out = []
+    for line in lines:
+        m = re.match(r"^([0-9a-f]{6})\s+LSU\s+[0-9a-f]{8}\s+(ld\S*\s+.*?sel=(\d+))", line)
+        if m and int(m.group(3)) == sel:
+            out.append((int(m.group(1), 16), m.group(2).strip()))
+    return out
+
+
+def arg0_of(lines, target):
+    """The constant a caller puts in the programmer's first argument, or None.
+
+    The argument travels in %r40, and a caller sets it with an `or` from zero or
+    an `ori` of an immediate. Anything else is reported as not read off rather than
+    guessed at, because the whole point of this check is which value arrives.
+
+    THE SETTER IS THE NEAREST ONE BEFORE THE CALL, not any in the routine. A
+    scan over the whole body found two different writers of %r40 in the PTT
+    path's 816 bundles and collapsed them to one unreadable answer, which looked
+    like the tool being unable to answer rather than the tool asking the wrong
+    question. Walking back from each `call` to the first assignment is the
+    dataflow question this check is about, and it is sound here because both
+    assignments sit in the call's own basic block -- a setter behind a branch
+    would need a reaching-definitions walk, and that case is reported as not read.
+    """
+    seen = []
+    for i, line in enumerate(lines):
+        if "call      0x%06x" % target not in line.replace("call   ", "call      "):
+            if not re.search(r"\bcall\s+0x0*%x\b" % target, line):
+                continue
+        for back in range(i, max(i - 24, -1), -1):
+            if re.search(r"\bor\s+%r40,%zero,%zero", lines[back]):
+                seen.append(0)
+                break
+            m = re.search(r"\bori\s+%r40,%zero,(\d+)", lines[back])
+            if m:
+                seen.append(int(m.group(1)))
+                break
+    if len(set(seen)) == 1:
+        return seen[0]
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Locate the verifier's buffer read and the programmer's re-read in a CMS "
+                    "image. Reads only; touches no hardware.")
+    ap.add_argument("image", help="a CMS image file")
+    a = ap.parse_args()
+    if not os.path.isfile(a.image):
+        sys.exit("toctou-window: %s is not a file" % a.image)
+
+    print("%s" % a.image)
+    print("")
+    guest_sites = {}
+    for name, lo, hi, what in ROUTINES:
+        lines = disassemble(a.image, lo, hi)
+        g = loads(lines, GUEST_SEL)
+        c = loads(lines, CMS_SEL)
+        guest_sites[name] = g
+        print("  %s  0x%06x  -- %s" % (name, lo, what))
+        if not g:
+            print("      no guest-space (sel=%d) load in [0x%06x, 0x%06x): this build does not "
+                  "put the routine here" % (GUEST_SEL, lo, hi))
+        for addr, text in g:
+            print("      0x%06x  %-34s  <- reads GUEST memory" % (addr, text))
+        print("      %d CMS-space (sel=%d) load(s) in the same range" % (len(c), CMS_SEL))
+        print("")
+
+    if not all(guest_sites.values()):
+        print("  Both routines must read guest space for the window to exist, and at least one")
+        print("  does not in this image. Nothing further is claimed about this build.")
+        return 1
+
+    print("  So the digest is taken over guest memory and the bytes committed to flash are read")
+    print("  from guest memory again, with the signature check between the two reads.")
+    print("")
+    print("  WHICH CALLER SENDS THE PROGRAMMER TO GUEST MEMORY. The programmer's guest read is")
+    print("  reached only when its first argument is zero; otherwise it reads CMS space.")
+    print("")
+    for name, lo, hi, what in CALLERS:
+        lines = disassemble(a.image, lo, hi)
+        arg0 = arg0_of(lines, 0x0ac0c0)
+        if arg0 is None:
+            verdict = "its first argument is not a constant this tool reads off"
+        elif arg0 == 0:
+            verdict = "arg0 = 0  -> the programmer reads GUEST memory"
+        else:
+            verdict = "arg0 = %d  -> the programmer reads CMS memory only" % arg0
+        print("      %-24s %-38s %s" % (name, what, verdict))
+    print("")
+    print("  The window is inside one pass, not between two: the hash, the check and the")
+    print("  programmer's re-read all sit in the same call, and the guest buffer is live for")
+    print("  all of it. Flash page programming is milliseconds per page and a region runs to")
+    print("  hundreds of kilobytes, so the last page is read many milliseconds after the digest.")
+    print("")
+    print("  NOT SHOWN HERE: that the programmed range is byte-identical to the hashed range.")
+    print("  The programmer's cursor and limit arrive from its caller through a loop this does")
+    print("  not trace. See this script's header for the three outcomes that remain open.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

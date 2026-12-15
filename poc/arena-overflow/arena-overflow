@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Build the update container that overflows CMS's DSA signature arena.
+
+The signature parser allocates each bignum component from one fixed 64 KB arena.
+Its allocator checks `cursor + n` against the arena with n counted in 32-bit
+limbs, then advances the cursor by `4n + 16` bytes. The container declares both
+limb counts, so a chosen pair walks the cursor far past the arena and the second
+copy writes the declared number of container bytes there, before the signature
+is verified.
+
+This program is arithmetic and a file writer. It issues no `WRMSR`, opens no
+device, and starts no process: it prints where the copy lands and, with `-o`,
+writes the container a ring-0 caller would hand to the firmware itself.
+
+The header fields it fills are the ones the update chapter publishes. The two
+platform gates sit at offsets that chapter does not give, so `--set OFF=VALUE`
+is how you fill them; this program does not guess them.
+"""
+
+import argparse
+import struct
+import sys
+
+# The arena and the allocator's two quantities.
+ARENA_BYTES = 65536
+LIMB_BYTES = 4
+OBJECT_HEADER_BYTES = 16
+
+# Published container header offsets.
+OFF_MAGIC = 0x00
+OFF_SECOND_WORD = 0x04
+OFF_HEADER_BYTES = 0x08
+OFF_PACKED_VERSION = 0x18
+OFF_R_LIMBS = 0x38
+OFF_S_LIMBS = 0x3C
+
+MAGIC = 0x795B6151
+DEFAULT_HEADER_BYTES = 192
+DEFAULT_FILL = 0xA5
+PATTERN_TOP_BYTE = 0x5A
+
+# The overflow this project ran on hardware, and what that run recorded.
+DEFAULT_SIZE_BYTES = 166496
+RECORDED_RUN = {
+    "r_limbs": 0,
+    "s_limbs": 58000,
+    "second_gate": 58016,
+    "cursor_end": 232032,
+    "past_arena": 166496,
+}
+
+NO_WRITE_PREFIXES = ("/dev/", "/proc/", "/sys/")
+
+
+class Refused(Exception):
+    """A configuration this program will not express."""
+
+
+def geometry(r, s, header_bytes=DEFAULT_HEADER_BYTES):
+    """Where the two copies land, for declared limb counts r and s."""
+    if r < 0 or s < 0:
+        raise Refused("limb counts are unsigned")
+    first_gate = r
+    cursor_1 = LIMB_BYTES * r + OBJECT_HEADER_BYTES
+    first_start = OBJECT_HEADER_BYTES
+    first_bytes = LIMB_BYTES * r
+    second_gate = cursor_1 + s
+    second_start = cursor_1 + OBJECT_HEADER_BYTES
+    second_bytes = LIMB_BYTES * s
+    cursor_end = second_start + second_bytes
+    # The published inequality is `cursor + n > limit -> fail`, in limbs.
+    admitted = first_gate <= ARENA_BYTES and second_gate <= ARENA_BYTES
+    refused_at = None
+    if first_gate > ARENA_BYTES:
+        refused_at = "first"
+    elif second_gate > ARENA_BYTES:
+        refused_at = "second"
+    past_arena = cursor_end - ARENA_BYTES
+    chosen_past = max(0, min(second_bytes, cursor_end - ARENA_BYTES))
+    return {
+        "r_limbs": r,
+        "s_limbs": s,
+        "first_gate": first_gate,
+        "first_start": first_start,
+        "first_bytes": first_bytes,
+        "cursor_1": cursor_1,
+        "second_gate": second_gate,
+        "second_start": second_start,
+        "second_bytes": second_bytes,
+        "cursor_end": cursor_end,
+        "admitted": admitted,
+        "refused_at": refused_at,
+        "past_arena": past_arena,
+        "chosen_past": chosen_past,
+        "header_bytes": header_bytes,
+        "container_bytes": header_bytes + LIMB_BYTES * (r + s),
+    }
+
+
+def limbs_for_size(size, r=0):
+    """The s limb count that puts the copy's end exactly `size` bytes past the arena."""
+    want = size + ARENA_BYTES - LIMB_BYTES * r - 2 * OBJECT_HEADER_BYTES
+    if want <= 0:
+        raise Refused("an overflow of %d bytes needs no second component at r=%d" % (size, r))
+    if want % LIMB_BYTES:
+        raise Refused("an overflow of %d bytes is not a whole number of %d-byte limbs"
+                      % (size, LIMB_BYTES))
+    return want // LIMB_BYTES
+
+
+def render(g):
+    """The geometry as a small table, with the arithmetic in it."""
+    rows = [
+        ("arena", "%d bytes" % ARENA_BYTES),
+        ("r limb count  +0x38", "%d" % g["r_limbs"]),
+        ("s limb count  +0x3c", "%d" % g["s_limbs"]),
+        ("", ""),
+        ("first allocation gate", "%d vs %d limbs" % (g["first_gate"], ARENA_BYTES)),
+        ("cursor after it", "%d*%d + %d = %d bytes"
+                            % (LIMB_BYTES, g["r_limbs"], OBJECT_HEADER_BYTES, g["cursor_1"])),
+        ("first copy", "%d bytes to arena [%d, %d)"
+                       % (g["first_bytes"], g["first_start"],
+                          g["first_start"] + g["first_bytes"])),
+        ("", ""),
+        ("second allocation gate", "%d + %d = %d vs %d limbs"
+                                   % (g["cursor_1"], g["s_limbs"], g["second_gate"],
+                                      ARENA_BYTES)),
+        ("cursor after it", "%d + %d*%d + %d = %d bytes"
+                            % (g["cursor_1"], LIMB_BYTES, g["s_limbs"],
+                               OBJECT_HEADER_BYTES, g["cursor_end"])),
+        ("second copy", "%d bytes to arena [%d, %d)"
+                        % (g["second_bytes"], g["second_start"], g["cursor_end"])),
+        ("", ""),
+        ("admitted", "yes" if g["admitted"]
+                     else "no, refused at the %s allocation" % g["refused_at"]),
+        ("past the arena", "%d - %d = %d bytes"
+                           % (g["cursor_end"], ARENA_BYTES, g["past_arena"])),
+        ("chosen bytes past it", "%d" % g["chosen_past"]),
+        ("container", "%d bytes, %d dwords, %d-byte header"
+                      % (g["container_bytes"], g["container_bytes"] // LIMB_BYTES,
+                         g["header_bytes"])),
+    ]
+    out = []
+    for name, value in rows:
+        out.append("%-24s %s" % (name, value) if name else "")
+    return "\n".join(out)
+
+
+def component_word(fill, pattern, dest_offset):
+    """One limb of a component: the caller's fill byte, or its own destination."""
+    if pattern:
+        return (PATTERN_TOP_BYTE << 24) | (dest_offset & 0xFFFFFF)
+    return (fill << 24) | (fill << 16) | (fill << 8) | fill
+
+
+def build(g, fill=DEFAULT_FILL, pattern=False, sets=()):
+    """The container bytes: the published header fields, then the two components."""
+    header_bytes = g["header_bytes"]
+    if header_bytes < OFF_S_LIMBS + 4:
+        raise Refused("a %d-byte header has no room for the limb counts at +0x3c"
+                      % header_bytes)
+    buf = bytearray(header_bytes)
+    for off, word in ((OFF_MAGIC, MAGIC),
+                      (OFF_SECOND_WORD, 0),
+                      (OFF_HEADER_BYTES, header_bytes),
+                      (OFF_PACKED_VERSION, 0),
+                      (OFF_R_LIMBS, g["r_limbs"]),
+                      (OFF_S_LIMBS, g["s_limbs"])):
+        struct.pack_into("<I", buf, off, word)
+    for off, word in sets:
+        if off + 4 > header_bytes:
+            raise Refused("--set 0x%02x=... is past the %d-byte header" % (off, header_bytes))
+        struct.pack_into("<I", buf, off, word)
+    trailer = bytearray()
+    for j in range(g["r_limbs"]):
+        trailer += struct.pack("<I", component_word(fill, pattern,
+                                                    g["first_start"] + LIMB_BYTES * j))
+    for j in range(g["s_limbs"]):
+        trailer += struct.pack("<I", component_word(fill, pattern,
+                                                    g["second_start"] + LIMB_BYTES * j))
+    return bytes(buf + trailer)
+
+
+def read_back(data, name):
+    """Parse a container at the published offsets and recompute its geometry."""
+    if len(data) < OFF_S_LIMBS + 4:
+        raise Refused("%s is %d bytes, shorter than the header" % (name, len(data)))
+
+    def word(off):
+        return struct.unpack_from("<I", data, off)[0]
+
+    if word(OFF_MAGIC) != MAGIC:
+        raise Refused("%s starts 0x%08x, not the container magic 0x%08x"
+                      % (name, word(OFF_MAGIC), MAGIC))
+    header_bytes = word(OFF_HEADER_BYTES)
+    if header_bytes % LIMB_BYTES or not OFF_S_LIMBS + 4 <= header_bytes <= len(data):
+        raise Refused("%s declares a %d-byte header, which its %d bytes cannot hold"
+                      % (name, header_bytes, len(data)))
+
+    fields = [
+        ("+0x00", "magic", word(OFF_MAGIC), "matches 0x%08x" % MAGIC),
+        ("+0x04", "second header word", word(OFF_SECOND_WORD), ""),
+        ("+0x08", "header length", word(OFF_HEADER_BYTES), "bytes"),
+        ("+0x18", "packed version", word(OFF_PACKED_VERSION), ""),
+        ("+0x38", "r limb count", word(OFF_R_LIMBS), ""),
+        ("+0x3c", "s limb count", word(OFF_S_LIMBS), ""),
+    ]
+    r, s = word(OFF_R_LIMBS), word(OFF_S_LIMBS)
+    g = geometry(r, s, header_bytes)
+    trailer_bytes = LIMB_BYTES * (r + s)
+    return fields, g, trailer_bytes
+
+
+def print_read_back(data, name):
+    fields, g, trailer_bytes = read_back(data, name)
+    print("%-24s %s, %d bytes, %d dwords" % ("file", name, len(data), len(data) // LIMB_BYTES))
+    for off, label, value, note in fields:
+        print(("%-6s %-20s 0x%08x %10d  %s" % (off, label, value, value, note)).rstrip())
+    print("%-24s %d bytes, file [%d, %d)"
+          % ("declared components", trailer_bytes, g["header_bytes"],
+             g["header_bytes"] + trailer_bytes))
+    print("%-24s %s" % ("file length agrees",
+                        "yes" if len(data) == g["container_bytes"]
+                        else "NO, the header and the file disagree"))
+    print("%-24s %d bytes to arena [%d, %d)"
+          % ("second copy", g["second_bytes"], g["second_start"], g["cursor_end"]))
+    print("%-24s %d bytes, %d of them chosen here"
+          % ("past the arena", g["past_arena"], g["chosen_past"]))
+
+
+def selftest():
+    """Assert the recorded overflow against this program's own geometry, both ways."""
+    checks = []
+
+    g = geometry(RECORDED_RUN["r_limbs"], RECORDED_RUN["s_limbs"])
+    got = (g["second_gate"], g["cursor_end"], g["past_arena"], g["admitted"])
+    want = (RECORDED_RUN["second_gate"], RECORDED_RUN["cursor_end"],
+            RECORDED_RUN["past_arena"], True)
+    checks.append(("geometry of the recorded run",
+                   "gate %d, cursor %d, past %d, admitted %s" % got,
+                   "gate %d, cursor %d, past %d, admitted %s" % want,
+                   got == want))
+
+    s = limbs_for_size(DEFAULT_SIZE_BYTES, 0)
+    back = geometry(0, s)["past_arena"]
+    got = (s, back)
+    want = (RECORDED_RUN["s_limbs"], RECORDED_RUN["past_arena"])
+    checks.append(("the default size, out and back",
+                   "s=%d, %d bytes past the arena" % got,
+                   "s=%d, %d bytes past the arena" % want,
+                   got == want))
+
+    data = build(geometry(0, s), fill=DEFAULT_FILL)
+    _, parsed, _ = read_back(data, "the default container")
+    # Count the emitted bytes that land past the arena by walking the trailer and
+    # placing each byte itself, not by reading the figure back out of geometry().
+    landed, wrong = 0, 0
+    trailer = data[parsed["header_bytes"]:]
+    for i, byte in enumerate(trailer):
+        if i < parsed["first_bytes"]:
+            dest = parsed["first_start"] + i
+        else:
+            dest = parsed["second_start"] + i - parsed["first_bytes"]
+        if dest >= ARENA_BYTES:
+            landed += 1
+            if byte != DEFAULT_FILL:
+                wrong += 1
+    got = (parsed["s_limbs"], parsed["past_arena"], landed, wrong, len(data))
+    want = (RECORDED_RUN["s_limbs"], RECORDED_RUN["past_arena"],
+            RECORDED_RUN["past_arena"], 0,
+            # From the recorded limb counts and the declared header, so a build()
+            # that emits the wrong number of bytes cannot satisfy this by parsing
+            # its own output.
+            DEFAULT_HEADER_BYTES
+            + LIMB_BYTES * (RECORDED_RUN["r_limbs"] + RECORDED_RUN["s_limbs"]))
+    fmt = "+0x3c=%d, past %d, %d emitted bytes land past it, %d of them not the fill, %d bytes"
+    checks.append(("the container reads back", fmt % got, fmt % want, got == want))
+
+    # The same chain against an overflow one limb larger, which must NOT agree. Without
+    # this check the three above pass whether or not the comparison can report a
+    # difference.
+    moved = DEFAULT_SIZE_BYTES + LIMB_BYTES
+    s_moved = limbs_for_size(moved, 0)
+    got = (s_moved, geometry(0, s_moved)["past_arena"])
+    want = (RECORDED_RUN["s_limbs"], RECORDED_RUN["past_arena"])
+    checks.append(("forced failure: an overflow of %d bytes" % moved,
+                   "s=%d, %d bytes past the arena" % got,
+                   "anything but s=%d, %d bytes past the arena" % want,
+                   got != want))
+
+    bad = 0
+    for name, got_s, want_s, ok in checks:
+        print("%-4s %-38s got %s" % ("ok" if ok else "FAIL", name, got_s))
+        if not ok:
+            bad += 1
+            print("     %-38s want %s" % ("", want_s))
+    print()
+    if bad:
+        print("SELFTEST FAILED: %d of %d checks disagree with the recorded "
+              "%d-byte overflow" % (bad, len(checks), RECORDED_RUN["past_arena"]))
+        return 1
+    print("SELFTEST PASSED: %d of %d checks, the recorded %d-byte overflow reproduced"
+          % (len(checks), len(checks), RECORDED_RUN["past_arena"]))
+    return 0
+
+
+def parse_set(text):
+    if "=" not in text:
+        raise argparse.ArgumentTypeError("want OFFSET=VALUE, got %r" % text)
+    off, value = text.split("=", 1)
+    try:
+        off, value = int(off, 0), int(value, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%r is not a number pair" % text)
+    if off < 0 or off % 4:
+        raise argparse.ArgumentTypeError("offset 0x%x is not a dword offset" % off)
+    return off, value & 0xFFFFFFFF
+
+
+def parse_byte(text):
+    value = int(text, 0)
+    if not 0 <= value <= 0xFF:
+        raise argparse.ArgumentTypeError("%r is not a byte" % text)
+    return value
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="arena-overflow",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Build the update container that overflows CMS's DSA signature arena, "
+                    "and print where its copy lands.",
+        epilog="This program writes a file and prints arithmetic. It issues no WRMSR, opens "
+               "no device and starts no process, so it does not deliver the container it "
+               "builds. With no -o it writes nothing at all.")
+    how_far = ap.add_mutually_exclusive_group()
+    how_far.add_argument("--size", type=lambda x: int(x, 0), metavar="BYTES",
+                         help="how far past the arena the copy should end "
+                              "(default %d)" % DEFAULT_SIZE_BYTES)
+    how_far.add_argument("--limbs", type=lambda x: int(x, 0), metavar="N",
+                      help="declare N limbs for the second component instead")
+    ap.add_argument("--r", type=lambda x: int(x, 0), default=0, metavar="N",
+                    help="declared limb count of the first component, which positions "
+                         "the cursor (default 0)")
+    content = ap.add_mutually_exclusive_group()
+    content.add_argument("--fill", type=parse_byte, metavar="BYTE",
+                         help="fill both components with this byte "
+                              "(default 0x%02x)" % DEFAULT_FILL)
+    content.add_argument("--pattern", action="store_true",
+                         help="give each limb its own destination offset, under a 0x%02x "
+                              "top byte" % PATTERN_TOP_BYTE)
+    ap.add_argument("-o", "--out", metavar="FILE",
+                    help="write the container here; with no -o nothing is written")
+    ap.add_argument("--header-length", type=lambda x: int(x, 0),
+                    default=DEFAULT_HEADER_BYTES, metavar="N",
+                    help="the header length to declare at +0x08 "
+                         "(default %d)" % DEFAULT_HEADER_BYTES)
+    ap.add_argument("--set", type=parse_set, action="append", default=[],
+                    metavar="OFF=VALUE", dest="sets",
+                    help="store VALUE as a little-endian dword at header offset OFF; "
+                         "repeatable, and the only way to fill an offset this program "
+                         "does not publish")
+    ap.add_argument("--read", metavar="FILE",
+                    help="parse a container's published header fields and recompute "
+                         "its geometry")
+    ap.add_argument("--selftest", action="store_true",
+                    help="assert the recorded overflow against this program's own geometry")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+
+    try:
+        if args.read:
+            with open(args.read, "rb") as fh:
+                print_read_back(fh.read(), args.read)
+            return 0
+
+        s = args.limbs if args.limbs is not None else limbs_for_size(
+            DEFAULT_SIZE_BYTES if args.size is None else args.size, args.r)
+        g = geometry(args.r, s, args.header_length)
+        print(render(g))
+        if args.out:
+            if args.out.startswith(NO_WRITE_PREFIXES):
+                raise Refused("%s is a device path, and this program writes files" % args.out)
+            data = build(g, fill=DEFAULT_FILL if args.fill is None else args.fill,
+                         pattern=args.pattern, sets=args.sets)
+            with open(args.out, "wb") as fh:
+                fh.write(data)
+            print()
+            print("%-24s %s, %d bytes, %d dwords"
+                  % ("wrote", args.out, len(data), len(data) // LIMB_BYTES))
+            print("%-24s %s" % ("content",
+                                "each limb holds its own destination offset" if args.pattern
+                                else "0x%02x in every component byte"
+                                     % (DEFAULT_FILL if args.fill is None else args.fill)))
+        elif args.sets or args.pattern or args.fill is not None:
+            print()
+            print("%-24s %s" % ("note", "no -o, so no container was written"))
+        return 0
+    except Refused as exc:
+        sys.stderr.write("arena-overflow: %s\n" % exc)
+        return 2
+    except OSError as exc:
+        sys.stderr.write("arena-overflow: %s\n" % exc)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
