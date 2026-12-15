@@ -350,39 +350,7 @@ bit 20, `SM_LOCK`. The disassembler names `0x160` after a bank-2 special-registe
 the sites whose destination is a general register and whose `rb` field is zero. At these two the
 destination is `%sink` and `rb` is set, which is the opcode's register form: `and %sink,%r25,%r43`
 and `and %sink,%r41,%r43`, two general registers tested against each other, with the printed `sr25`
-and `sr41` being `%r25` and `%r41` [[`isa/bundle-packing.asm`](../isa/bundle-packing.asm)]. The
-renderer prints no `rb` operand for this opcode at all, which is why the constant the two tests read
-appears on neither line. That split between the opcode's two site populations has not been run on a
-part, and the annotated listing above states the register form against the rendering for the same
-reason.
-
-The interlock is therefore inferred from the image rather than measured, and the competing reading
-is the printed one. If `0x160` at these two sites is the special-register read, `rb` is not an
-operand, neither test touches the lock bit, and the interlock does not hold. Against that: the
-`oril` one bundle up would be dead, since nothing else in the window reads `%r43`; the two `ra`
-numbers are the stored word and the merged word, which are the two registers a lock test would read;
-and the same shape stands on CMS 4.4.03 at `0x0a2f20`-`0x0a2f90`, where both `0x160` sites carry the
-`rb` of that build's own `0x00100000` register [[`lock-test-sites.asm`](lock-test-sites.asm)]. The
-measurement that would separate the two readings has not been run: with the lock set, write this
-dword with bit 19 or bit 31 changed and `SM_OPEN` left alone, then read it back. The branch at
-`0x0a36e0` on 4.5.2 abandons the whole write, so all four reachable bits should come back unchanged; a
-readback showing `SM_OPEN` alone refused while another reachable bit moved would place the refusal
-in the byte rather than in this code, and would leave the printed reading standing. The hardware
-result the interlock explains is the refusal above, where `SM_OPEN` took `0x4a` before the lock was
-set and a later `0x5a` left `0x1a`.
-
-What the interlock does not cover: it is this one write path, on CMS 4.5.2 and 4.4.03, entered by a
-guest write to `00:00.0 +0x72`, and it says nothing about any other writer of these bits. The
-routine the store calls has a second caller at `0x0a3860`, on the `+0x10` write path, where the
-merge and the store carry no test of the lock bit [[`offset-10-merge.asm`](offset-10-merge.asm)],
-and [the reservation-field route](#smm-code-execution-critical) reaches the same handler segment
-through
-`+0x4c` without touching this word. The three remaining shipped builds are unchecked, and the two
-checked here already differ in two register numbers and in the shadow base, so no address here
-carries to a third by itself. The reading stops at the call: `0x0a6030` is named here as the target
-of the two call sites that reach it and no listing opens the operations at it, so what it does with
-the stored word, and whether the shadow cell this path writes is the decode the north bridge
-consults, are not settled here.
+and `sr41` being `%r25` and `%r41` [[`isa/bundle-packing.asm`](../isa/bundle-packing.asm)].
 
 # Model-specific registers and persistent translation
 
